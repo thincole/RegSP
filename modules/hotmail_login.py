@@ -17,7 +17,7 @@ from selenium.webdriver.common.keys import Keys
 import config
 from utils.logger import get_logger
 from utils.wait_helpers import (
-    wait_for_element, wait_for_page_load, safe_click, safe_send_keys,
+    wait_for_element, wait_for_page_load, safe_click, safe_send_keys, zero_implicit_wait,
 )
 from utils.error_handler import (
     LoginFailedError,
@@ -84,15 +84,13 @@ _global_default_recovery_domain = TEMPMAIL_DOMAIN
 
 
 def set_preferred_recovery_domain(domain: str) -> None:
-    """Thiết lập domain khôi phục ưu tiên cho luồng hiện tại (vd: fviainboxes.com hoặc nguyenmaucole.io.vn)."""
-    global _global_default_recovery_domain
+    """Thiết lập domain khôi phục ưu tiên cho luồng hiện tại (thread-local, không ghi đè luồng khác)."""
     dom = (domain or TEMPMAIL_DOMAIN).strip().lstrip("@").lower()
     _thread_ctx.recovery_domain = dom
-    _global_default_recovery_domain = dom
 
 
 def get_preferred_recovery_domain(explicit_domain: str = "") -> str:
-    """Lấy domain khôi phục ưu tiên đã chọn trên GUI."""
+    """Lấy domain khôi phục ưu tiên đã chọn cho luồng hiện tại."""
     if explicit_domain and explicit_domain.strip():
         return explicit_domain.strip().lstrip("@").lower()
     return getattr(_thread_ctx, "recovery_domain", None) or _global_default_recovery_domain or TEMPMAIL_DOMAIN
@@ -141,41 +139,19 @@ def _open_new_tab(driver: WebDriver, url: str) -> bool:
             except Exception:
                 pass
         finally:
-            driver.set_page_load_timeout(config.PAGE_LOAD_TIMEOUT)
-        logger.info(f"Đã mở Tab mới: {url}")
-        return True
-    except Exception as e:
-        logger.error(f"Lỗi mở tab mới: {e}")
-        return False
-
-
-def _click_sign_in_button(driver: WebDriver) -> bool:
-    """Tìm và click nút 'Đăng nhập' trên trang Microsoft Support."""
-    logger.info("Đang tìm nút 'Đăng nhập' trên trang Support...")
-
-    selectors = [
-        (By.XPATH, "//a[contains(normalize-space(), 'Đăng nhập') or contains(normalize-space(), 'Đăng Nhập') or contains(normalize-space(), 'Sign in')]"),
-        (By.CSS_SELECTOR, "a[href*='outlook.live.com'], a[href*='login.live.com'], a[href*='fwlink']"),
-        (By.XPATH, "//button[contains(normalize-space(), 'Đăng nhập')]"),
-    ]
-
-    for by, value in selectors:
-        btn = wait_for_element(driver, by, value, timeout=5, condition="presence")
-        if btn:
             try:
-                driver.execute_script("window.stop();")
+                driver.set_page_load_timeout(config.PAGE_LOAD_TIMEOUT)
             except Exception:
                 pass
-            btn_text = btn.text.strip()
-            logger.info(f"Tìm thấy nút: '{btn_text}'")
-            if not safe_click(btn, delay=2.0):
-                driver.execute_script("arguments[0].click();", btn)
-                time.sleep(2.0)
-            logger.info("Đã click nút 'Đăng nhập'")
-            return True
-
-    logger.error("Không tìm thấy nút 'Đăng nhập'")
-    return False
+        logger.info(f"Đã mở Tab mới: {url}")
+        return True
+    except BrowserClosedError:
+        raise
+    except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
+        logger.error(f"Lỗi mở tab mới: {e}")
+        return False
 
 
 def _handle_microsoft_outlook_landing_page(driver: WebDriver) -> bool:
@@ -346,11 +322,8 @@ def _submit_password_with_fallbacks(driver: WebDriver, candidates: list) -> bool
     initial_handles = set(driver.window_handles)
 
     for idx, cand_pw in enumerate(unique_cands):
-        # Nếu cửa sổ popup OAuth đã tự đóng sau lần submit trước -> thành công
-        try:
-            if len(driver.window_handles) < len(initial_handles):
-                return True
-        except Exception:
+        check_browser_alive(driver)
+        if len(driver.window_handles) < len(initial_handles):
             return True
 
         pass_input = wait_for_element(
@@ -358,15 +331,12 @@ def _submit_password_with_fallbacks(driver: WebDriver, candidates: list) -> bool
             timeout=5 if idx == 0 else 4, condition="visible",
         )
         if not pass_input:
-            # Không còn ô nhập password trên màn hình -> đã qua bước mật khẩu
             return True
 
         if idx == 0:
-            logger.info(f"Điền mật khẩu Hotmail: '{cand_pw}'...")
+            logger.info("Điền mật khẩu Hotmail...")
         else:
-            logger.warning(
-                f"⚠️ Mật khẩu trước không đúng -> Chuyển sang dùng mật khẩu dự phòng (Google Sheet / cấu hình): '{cand_pw}'..."
-            )
+            logger.warning(f"⚠️ Mật khẩu trước không đúng -> Thử mật khẩu dự phòng #{idx + 1}...")
 
         try:
             safe_click(pass_input, delay=0.2)
@@ -377,8 +347,12 @@ def _submit_password_with_fallbacks(driver: WebDriver, candidates: list) -> bool
             except Exception:
                 pass
             safe_send_keys(pass_input, cand_pw, delay=0.8, clear_first=False)
+        except BrowserClosedError:
+            raise
         except Exception as e:
-            logger.debug(f"Lỗi khi nhập mật khẩu '{cand_pw}': {e}")
+            if is_browser_closed_exception(e):
+                raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
+            logger.debug(f"Lỗi khi nhập mật khẩu Hotmail: {e}")
             continue
 
         signin_btn = wait_for_element(
@@ -395,11 +369,10 @@ def _submit_password_with_fallbacks(driver: WebDriver, candidates: list) -> bool
             pass_input.send_keys(Keys.RETURN)
             time.sleep(2.0)
 
-        # Chờ tối đa 4s để kiểm tra kết quả: hoặc chuyển trang (mất ô password), hoặc hiện thông báo lỗi đỏ
         pwd_accepted = False
-        driver.implicitly_wait(0)
-        try:
+        with zero_implicit_wait(driver):
             for _ in range(8):
+                check_browser_alive(driver)
                 if len(driver.window_handles) < len(initial_handles):
                     pwd_accepted = True
                     break
@@ -423,23 +396,27 @@ def _submit_password_with_fallbacks(driver: WebDriver, candidates: list) -> bool
                     if el.is_displayed()
                 ]
                 if not visible_pwds:
-                    # Đợi thêm 0.5s xác nhận không phải trang đang reload lại ô password
                     time.sleep(0.5)
                     visible_pwds_retry = [
                         el for el in driver.find_elements(By.CSS_SELECTOR, pwd_selector)
                         if el.is_displayed()
                     ]
-                    body_retry = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
+                    try:
+                        body_retry = _norm_text(driver.find_element(By.TAG_NAME, "body").text)
+                    except Exception:
+                        body_retry = ""
                     if not visible_pwds_retry and "incorrect" not in body_retry and "không chính xác" not in body_retry:
                         pwd_accepted = True
                         break
 
                 time.sleep(0.5)
-        finally:
-            driver.implicitly_wait(5)
 
         if pwd_accepted:
-            logger.info(f"✅ Mật khẩu '{cand_pw}' chính xác!")
+            try:
+                driver._dsh_matched_hotmail_pwd = cand_pw
+            except Exception:
+                pass
+            logger.info("✅ Mật khẩu Hotmail chính xác!")
             return True
 
     return False
@@ -703,17 +680,20 @@ def _fetch_code_from_tempmail(
             if resp.status_code == 200:
                 emails = resp.json()
                 if isinstance(emails, list) and emails:
-                    # Lấy thư mới nhất (id > min_id)
-                    latest = emails[0]
-                    mail_id = int(latest.get("id", 0))
-                    if mail_id > min_id:
-                        body = latest.get("body_html", "") or ""
-                        subject = latest.get("subject", "") or ""
-                        match = re.search(r"Security code:\s*(\d{6})", body, re.IGNORECASE)
-                        if not match:
-                            match = re.search(r"\b(\d{6})\b", body + " " + subject)
-                        if match:
-                            code = match.group(1)
+                    for item in emails:
+                        if not isinstance(item, dict):
+                            continue
+                        try:
+                            mail_id = int(item.get("id", 0) or 0)
+                        except (TypeError, ValueError):
+                            mail_id = 0
+                        if mail_id <= min_id:
+                            continue
+                        body_html = str(item.get("body_html", "") or "")
+                        body_text = str(item.get("body_text", "") or "")
+                        subject = str(item.get("subject", "") or "")
+                        code = _extract_ms_code_from_email_content(subject, body_text, body_html)
+                        if code:
                             logger.info(f"✅ Đã lấy được mã xác nhận từ {TEMPMAIL_DOMAIN}: {code}")
                             return code
         except Exception as e:
@@ -744,21 +724,27 @@ def _fetch_code_from_tempmail(
                     safe_click(mail_item, delay=1.0)
                     view_body = wait_for_element(driver, By.ID, "view-body", timeout=5, condition="visible")
                     if view_body:
-                        text = view_body.text
-                        match = re.search(r"Security code:\s*(\d{6})", text, re.IGNORECASE) or re.search(r"\b(\d{6})\b", text)
-                        if match:
-                            code = match.group(1)
+                        code = _extract_ms_code_from_email_content(
+                            "", view_body.text or "", view_body.get_attribute("innerHTML") or ""
+                        )
+                        if code:
                             logger.info(f"✅ Đã lấy được mã trên web mail.nguyenmaucole.io.vn: {code}")
-                            driver.close()
-                            driver.switch_to.window(current_handle)
                             return code
+    except BrowserClosedError:
+        raise
     except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
         logger.warning(f"Fallback mở web mail.nguyenmaucole.io.vn lỗi: {e}")
     finally:
         try:
             if driver.current_window_handle != current_handle and len(driver.window_handles) > 1:
                 driver.close()
-            driver.switch_to.window(current_handle)
+        except Exception:
+            pass
+        try:
+            if current_handle in driver.window_handles:
+                driver.switch_to.window(current_handle)
         except Exception:
             pass
 
@@ -856,16 +842,8 @@ def _fetch_code_from_fviainboxes(
                                 body_html = body_resp.text
                         except Exception:
                             body_html = body_resp.text
-                    body_clean = re.sub(r"<[^>]+>", " ", body_html)
-                    match = re.search(
-                        r"(?:Security code|single-use code is|code is)[^0-9]*(\d{6,7})\b",
-                        body_clean,
-                        re.IGNORECASE,
-                    )
-                    if not match:
-                        match = re.search(r"\b(\d{6})\b", body_clean + " " + subject)
-                    if match:
-                        code = match.group(1)
+                    code = _extract_ms_code_from_email_content(subject, "", body_html)
+                    if code:
                         logger.info(f"✅ Đã lấy được mã xác nhận từ {target_domain}: {code}")
                         return code
         except Exception as e:
@@ -948,20 +926,10 @@ def _fetch_code_from_fviainboxes(
                                 driver.switch_to.default_content()
                             except Exception:
                                 driver.switch_to.default_content()
-                        src_clean = re.sub(r"<[^>]+>", " ", srcdoc)
-                        match = (
-                            re.search(
-                                r"(?:Security code|single-use code is|code is)[^0-9]*(\d{6,7})\b",
-                                src_clean,
-                                re.IGNORECASE,
-                            )
-                            or re.search(r"\b(\d{6})\b", src_clean)
-                        )
-                        if match:
-                            code = match.group(1)
+                        code = _extract_ms_code_from_email_content("", "", srcdoc)
+                        if code:
                             logger.info(f"✅ Đã lấy được mã trên web {FVIA_DOMAIN} ({target_domain}): {code}")
                             return code
-                # Nếu chưa có thư, bấm lại Get Email / Refresh
                 refresh_btn = wait_for_element(
                     driver, By.XPATH, "//button[contains(., 'Get Email')]", timeout=2, condition="clickable"
                 )
@@ -969,13 +937,21 @@ def _fetch_code_from_fviainboxes(
                     safe_click(refresh_btn, delay=3.0)
                 else:
                     time.sleep(3)
+    except BrowserClosedError:
+        raise
     except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
         logger.warning(f"Lỗi khi lấy code trên web {FVIA_DOMAIN}: {e}")
     finally:
         try:
             if driver.current_window_handle != current_handle and len(driver.window_handles) > 1:
                 driver.close()
-            driver.switch_to.window(current_handle)
+        except Exception:
+            pass
+        try:
+            if current_handle in driver.window_handles:
+                driver.switch_to.window(current_handle)
         except Exception:
             pass
 
@@ -1059,9 +1035,8 @@ def _fetch_code_from_boxnt(
                         continue
                     subject = str(msg.get("subject", "") or "")
                     snippet = str(msg.get("snippet", "") or "")
-                    body_text = f"{subject} {snippet}"
-
-                    # Lấy thêm nội dung chi tiết từ /api/v1/messages/{id}
+                    raw_html = ""
+                    raw_txt = snippet
                     try:
                         detail_resp = requests.get(
                             f"{BOXNT_API_BASE}/messages/{msg_id}",
@@ -1071,20 +1046,12 @@ def _fetch_code_from_boxnt(
                         if detail_resp.status_code == 200:
                             d_data = detail_resp.json().get("data") or {}
                             raw_html = str(d_data.get("html", "") or "")
-                            raw_txt = str(d_data.get("text", "") or "")
-                            body_text += " " + raw_txt + " " + re.sub(r"<[^>]+>", " ", raw_html)
+                            raw_txt = snippet + " " + str(d_data.get("text", "") or "")
                     except Exception:
                         pass
 
-                    match = re.search(
-                        r"(?:Security code|single-use code is|code is|mã bảo mật)[^0-9]*(\d{6,7})\b",
-                        body_text,
-                        re.IGNORECASE,
-                    )
-                    if not match:
-                        match = re.search(r"\b(\d{6})\b", body_text)
-                    if match:
-                        code = match.group(1)
+                    code = _extract_ms_code_from_email_content(subject, raw_txt, raw_html)
+                    if code:
                         logger.info(f"✅ Đã lấy được mã xác nhận từ {target_domain} (API boxnt.com): {code}")
                         return code
         except Exception as e:
@@ -1178,27 +1145,26 @@ def _fetch_code_from_boxnt(
                         except Exception:
                             content_str = ""
 
-                    clean_str = re.sub(r"<[^>]+>", " ", content_str)
-                    match = (
-                        re.search(
-                            r"(?:Security code|single-use code is|code is|mã bảo mật)[^0-9]*(\d{6,7})\b",
-                            clean_str,
-                            re.IGNORECASE,
-                        )
-                        or re.search(r"\b(\d{6})\b", clean_str)
-                    )
-                    if match:
-                        code = match.group(1)
+                    code = _extract_ms_code_from_email_content("", "", content_str)
+                    if code:
                         logger.info(f"✅ Đã lấy được mã trên web {BOXNT_DOMAIN} ({target_domain}): {code}")
                         return code
                 time.sleep(3)
+    except BrowserClosedError:
+        raise
     except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
         logger.warning(f"Lỗi khi lấy code trên web {BOXNT_DOMAIN}: {e}")
     finally:
         try:
             if driver.current_window_handle != current_handle and len(driver.window_handles) > 1:
                 driver.close()
-            driver.switch_to.window(current_handle)
+        except Exception:
+            pass
+        try:
+            if current_handle in driver.window_handles:
+                driver.switch_to.window(current_handle)
         except Exception:
             pass
 
@@ -1348,6 +1314,7 @@ def _fetch_code_from_getnada(
         time.sleep(3)
 
     # Bước 2: Fallback mở https://inboxes.com/ trên trình duyệt Gemlogin và dùng fetch cùng origin
+    session.close()
     remaining = timeout - (time.time() - start_time)
     if remaining < 8:
         remaining = 25
@@ -1409,13 +1376,21 @@ def _fetch_code_from_getnada(
             except Exception as web_err:
                 logger.debug(f"Lỗi fetch trên tab inboxes.com: {web_err}")
             time.sleep(3)
+    except BrowserClosedError:
+        raise
     except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
         logger.warning(f"Lỗi khi lấy code trên web inboxes.com: {e}")
     finally:
         try:
             if driver.current_window_handle != current_handle and len(driver.window_handles) > 1:
                 driver.close()
-            driver.switch_to.window(current_handle)
+        except Exception:
+            pass
+        try:
+            if current_handle in driver.window_handles:
+                driver.switch_to.window(current_handle)
         except Exception:
             pass
 
@@ -1573,10 +1548,12 @@ def _handle_add_recovery_email(
             return False
         if is_six_boxes:
             url_before_code = driver.current_url
-            logger.info(f"Đang điền mã {code} vào 6 ô codeEntry...")
-            for i, ch in enumerate(code[:6]):
-                box = driver.find_element(By.ID, f"codeEntry-{i}")
-                box.send_keys(ch)
+            logger.info(f"Đang điền mã {code} vào các ô codeEntry...")
+            for i, ch in enumerate(code):
+                boxes = driver.find_elements(By.ID, f"codeEntry-{i}")
+                if not boxes:
+                    break
+                boxes[0].send_keys(ch)
                 time.sleep(0.15)
             for _ in range(12):
                 time.sleep(1)
@@ -1651,6 +1628,25 @@ def _handle_add_recovery_email(
         except Exception:
             pass
 
+    # Snapshot IDs hiện có TRƯỚC khi bấm 'Send a code' để không bỏ sót thư OTP đến nhanh
+    min_mail_id = 0
+    fvia_seen_ids = set()
+    boxnt_seen_ids = set()
+    getnada_seen_ids = set()
+
+    def _snapshot_for_domain(prefix_val: str, dom_val: str) -> None:
+        nonlocal min_mail_id, fvia_seen_ids, boxnt_seen_ids, getnada_seen_ids
+        if _is_fvia_domain(dom_val):
+            fvia_seen_ids = _get_existing_fviainboxes_ids(prefix_val, domain=dom_val)
+        elif _is_boxnt_domain(dom_val):
+            boxnt_seen_ids = _get_existing_boxnt_ids(prefix_val, domain=dom_val)
+        elif _is_getnada_domain(dom_val):
+            getnada_seen_ids = _get_existing_getnada_ids(prefix_val, domain=dom_val)
+        else:
+            min_mail_id = _get_latest_tempmail_id(prefix_val)
+
+    _snapshot_for_domain(rec_prefix, rec_domain)
+
     # Bước 1b: Nếu đang ở màn hình "Almost there" / "Sắp hoàn thành" ("Send a code to ..." / "Gửi mã đến ...") hoặc "Verify your identity"
     body_lower_curr = _norm_text(body_text)
     is_verify_email_input_screen = (
@@ -1685,7 +1681,6 @@ def _handle_add_recovery_email(
                 time.sleep(2.0)
             clicked_option = True
         else:
-            # Fallback JS chuẩn hóa NFC (xử lý chữ 'Gửi mã đến ...' dạng NFD hoặc thẻ div/button không khớp XPath)
             try:
                 clicked_option = bool(
                     driver.execute_script(
@@ -1725,16 +1720,19 @@ def _handle_add_recovery_email(
             logger.info("Đã chọn phương thức 'Send a code to ... / Gửi mã đến ...' qua Email khôi phục")
             try:
                 body_text = driver.find_element(By.TAG_NAME, "body").text
+                old_rec_domain = rec_domain
                 target_recovery_email = _resolve_recovery_email(
                     hotmail_email, recovery_email, body_text, preferred_domain=preferred_domain, is_adding_new=False
                 )
                 rec_prefix, rec_domain = target_recovery_email.split("@", 1)
                 rec_prefix = rec_prefix.strip().lower()
                 rec_domain = rec_domain.strip().lower()
+                if rec_domain != old_rec_domain:
+                    _snapshot_for_domain(rec_prefix, rec_domain)
             except Exception:
                 pass
 
-    # Bước 2: Chờ màn hình nhập địa chỉ email khôi phục (hoặc nếu đã chuyển thẳng sang ô nhập 6 số code)
+    # Bước 2: Chờ màn hình nhập địa chỉ email khôi phục (hoặc nếu đã chuyển thẳng sang ô nhập code)
     time.sleep(1)
     try:
         body_now = (driver.find_element(By.TAG_NAME, "body").text or "")
@@ -1746,21 +1744,9 @@ def _handle_add_recovery_email(
             rec_prefix, rec_domain = target_recovery_email.split("@", 1)
             rec_prefix = rec_prefix.strip().lower()
             rec_domain = rec_domain.strip().lower()
+            _snapshot_for_domain(rec_prefix, rec_domain)
     except Exception:
         pass
-
-    min_mail_id = 0
-    fvia_seen_ids = set()
-    boxnt_seen_ids = set()
-    getnada_seen_ids = set()
-    if _is_fvia_domain(rec_domain):
-        fvia_seen_ids = _get_existing_fviainboxes_ids(rec_prefix, domain=rec_domain)
-    elif _is_boxnt_domain(rec_domain):
-        boxnt_seen_ids = _get_existing_boxnt_ids(rec_prefix, domain=rec_domain)
-    elif _is_getnada_domain(rec_domain):
-        getnada_seen_ids = _get_existing_getnada_ids(rec_prefix, domain=rec_domain)
-    else:
-        min_mail_id = _get_latest_tempmail_id(rec_prefix)
 
     email_inp = wait_for_element(
         driver,
@@ -1895,13 +1881,15 @@ def _handle_add_recovery_email(
     if not code:
         return False
 
-    # Điền code vào 6 ô (codeEntry-0 .. codeEntry-5) hoặc 1 ô (#iOttText)
+    # Điền code vào các ô codeEntry-0..N hoặc 1 ô (#iOttText)
     if is_six_boxes:
         url_before_code = driver.current_url
-        logger.info(f"Đang điền mã {code} vào 6 ô codeEntry...")
-        for i, ch in enumerate(code[:6]):
-            box = driver.find_element(By.ID, f"codeEntry-{i}")
-            box.send_keys(ch)
+        logger.info(f"Đang điền mã {code} vào các ô codeEntry...")
+        for i, ch in enumerate(code):
+            boxes = driver.find_elements(By.ID, f"codeEntry-{i}")
+            if not boxes:
+                break
+            boxes[0].send_keys(ch)
             time.sleep(0.15)
         # Chờ trang tự chuyển sang bước tiếp theo (hoặc popup tự đóng) sau khi điền đủ 6 số (tối đa 12s)
         for _ in range(12):
@@ -2497,17 +2485,29 @@ def _handle_forwarding_signin(
         logger.debug(f"Lỗi khi xử lý xác minh email trong popup Forwarding: {e}")
 
     # Chờ popup tự đóng (tối đa 10s)
+    popup_closed = True
     if popup_handle:
+        popup_closed = False
         for _ in range(20):
             if popup_handle not in driver.window_handles:
+                popup_closed = True
                 break
             time.sleep(0.5)
+        if not popup_closed and popup_handle in driver.window_handles and len(driver.window_handles) > 1:
+            try:
+                driver.switch_to.window(popup_handle)
+                driver.close()
+            except Exception:
+                pass
         if main_handle in driver.window_handles:
             driver.switch_to.window(main_handle)
 
     time.sleep(3)
-    logger.info("✅ Đã hoàn tất bước Sign in xác thực Forwarding!")
-    return True
+    if popup_closed:
+        logger.info("✅ Đã hoàn tất bước Sign in xác thực Forwarding!")
+        return True
+    logger.warning("⚠️ Popup Sign in xác thực Forwarding chưa tự đóng sau 10s")
+    return False
 
 
 def _is_hotmail_already_logged_in(driver: WebDriver) -> bool:
@@ -2586,22 +2586,20 @@ def _ensure_hotmail_logged_in_before_forwarding(
     primary_new_pass = new_hotmail_pass or getattr(config, "NEW_HOTMAIL_PASSWORD", "Khoa01@@c")
     logger.info(
         f"ℹ️ Hotmail chưa đăng nhập (URL: {driver.current_url[:65]}) "
-        f"-> Đăng nhập tài khoản {hotmail_email} (ưu tiên '{primary_new_pass}', nếu sai dùng pass Google Sheet)..."
+        f"-> Đăng nhập tài khoản {hotmail_email}..."
     )
 
     cur_u = (driver.current_url or "").lower()
-    driver.implicitly_wait(0)
-    try:
-        has_login_ui = bool(
-            driver.find_elements(
-                By.CSS_SELECTOR,
-                "input[type='email'], #i0116, #usernameEntry, input[name='loginfmt'], input[type='password'], #i0118, #passwordEntry, input[name='passwd']",
+    with zero_implicit_wait(driver):
+        try:
+            has_login_ui = bool(
+                driver.find_elements(
+                    By.CSS_SELECTOR,
+                    "input[type='email'], #i0116, #usernameEntry, input[name='loginfmt'], input[type='password'], #i0118, #passwordEntry, input[name='passwd']",
+                )
             )
-        )
-    except Exception:
-        has_login_ui = False
-    finally:
-        driver.implicitly_wait(5)
+        except Exception:
+            has_login_ui = False
 
     if "login.live.com" not in cur_u and not has_login_ui:
         driver.get("https://outlook.live.com/owa/?nlp=1")
@@ -2613,56 +2611,56 @@ def _ensure_hotmail_logged_in_before_forwarding(
                 logger.info("✅ Hotmail đã đăng nhập sẵn sau khi bấm Sign in!")
                 return True
 
-    # Nếu hiện màn hình 'Pick an account' có sẵn email, bấm vào tài khoản đó; ngược lại nhập email
     clicked_Tile = False
-    driver.implicitly_wait(0)
-    try:
-        b_low = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
-        if "pick an account" in b_low and hotmail_email:
-            acc_els = [
-                el for el in driver.find_elements(
-                    By.XPATH,
-                    f"//*[contains(translate(normalize-space(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '{hotmail_email.lower()}')]",
-                )
-                if el.is_displayed()
-            ]
-            if acc_els:
-                logger.info(f"Chọn tài khoản '{hotmail_email}' trên màn hình Pick an account...")
-                safe_click(acc_els[0], delay=2.0)
-                clicked_Tile = True
-    except Exception:
-        pass
-    finally:
-        driver.implicitly_wait(5)
+    with zero_implicit_wait(driver):
+        try:
+            b_low = (driver.find_element(By.TAG_NAME, "body").text or "").lower()
+            if "pick an account" in b_low and hotmail_email:
+                acc_els = [
+                    el for el in driver.find_elements(
+                        By.XPATH,
+                        f"//*[contains(translate(normalize-space(), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), '{hotmail_email.lower()}')]",
+                    )
+                    if el.is_displayed()
+                ]
+                if acc_els:
+                    logger.info(f"Chọn tài khoản '{hotmail_email}' trên màn hình Pick an account...")
+                    safe_click(acc_els[0], delay=2.0)
+                    clicked_Tile = True
+        except Exception:
+            pass
 
     if not clicked_Tile:
-        driver.implicitly_wait(0)
-        try:
-            pwd_visible = any(
-                el.is_displayed()
-                for el in driver.find_elements(
-                    By.CSS_SELECTOR, "input[type='password'], #i0118, #passwordEntry, input[name='passwd']"
+        with zero_implicit_wait(driver):
+            try:
+                pwd_visible = any(
+                    el.is_displayed()
+                    for el in driver.find_elements(
+                        By.CSS_SELECTOR, "input[type='password'], #i0118, #passwordEntry, input[name='passwd']"
+                    )
                 )
-            )
-        except Exception:
-            pwd_visible = False
-        finally:
-            driver.implicitly_wait(5)
+            except Exception:
+                pwd_visible = False
 
         if not pwd_visible:
-            _enter_email(driver, hotmail_email)
+            if not _enter_email(driver, hotmail_email):
+                return False
 
-    # Nhập mật khẩu: thử primary_new_pass ('Khoa01@@c'), nếu không đúng tự động dùng old_hotmail_pass (trong Google Sheet)
-    _enter_password(
+    if not _enter_password(
         driver,
         primary_new_pass,
         hotmail_email,
         recovery_email,
         fallback_password=old_hotmail_pass,
-    )
+    ):
+        return False
 
     handle_microsoft_prompts(driver, hotmail_email, recovery_email, current_password=old_hotmail_pass or primary_new_pass)
     time.sleep(2)
+    cur_after = (driver.current_url or "").lower()
+    if any(k in cur_after for k in ("login.live.com/login.srf", "interrupt/credentialaction", "identity/confirm")):
+        logger.warning(f"⚠️ Hotmail chưa hoàn tất đăng nhập trước Bước 3 (URL: {driver.current_url[:75]})")
+        return False
     logger.info("✅ Đã hoàn tất đăng nhập lại Hotmail, chuyển sang Bước 3!")
     return True
 
@@ -2685,17 +2683,18 @@ def setup_hotmail_forwarding(
     """
     prefix = hotmail_email.split("@")[0].strip().lower()
     target_dom = (target_domain or TEMPMAIL_DOMAIN).strip().lstrip("@").lower()
-    forward_email = f"{prefix}@{target_dom}"
+    forward_email = target_dom if "@" in target_dom else f"{prefix}@{target_dom}"
     forwarding_url = "https://outlook.live.com/mail/options/mail/forwarding"
     if not new_hotmail_pass:
-        new_hotmail_pass = getattr(config, "NEW_HOTMAIL_PASSWORD", "Khoa01@c")
+        new_hotmail_pass = getattr(config, "NEW_HOTMAIL_PASSWORD", "Khoa01@@c")
 
     logger.info(f"=== BƯỚC 4: Cài đặt Forwarding ({forwarding_url} -> {forward_email}) ===")
     try:
-        # Kiểm tra đã login Hotmail chưa; nếu chưa thì login bằng mật khẩu mới trước khi vào trang Forwarding
-        _ensure_hotmail_logged_in_before_forwarding(
+        if not _ensure_hotmail_logged_in_before_forwarding(
             driver, hotmail_email, new_hotmail_pass, old_hotmail_pass, recovery_email
-        )
+        ):
+            logger.error("Không đăng nhập được Hotmail trước khi vào cài đặt Forwarding")
+            return ""
 
         driver.get(forwarding_url)
         wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
@@ -2861,15 +2860,34 @@ def setup_hotmail_forwarding(
         )
         if save_btn:
             if not safe_click(save_btn, delay=3.0):
-                # Nếu bị che bởi hộp thoại quyền riêng tư mới hiện lên -> bấm 'Accept' rồi bấm lại 'Save'
                 _dismiss_outlook_popups(driver)
                 if not safe_click(save_btn, delay=3.0):
                     driver.execute_script("arguments[0].click();", save_btn)
                     time.sleep(3.0)
             _dismiss_outlook_popups(driver)
-            logger.info("✅ Đã bấm 'Save' lưu cài đặt Forwarding thành công!")
+            logger.info("✅ Đã bấm 'Save' lưu cài đặt Forwarding!")
         else:
             logger.info("Cài đặt Forwarding đã được lưu trước đó (không cần bấm Save)")
+
+        # Xác nhận trạng thái công tắc & địa chỉ sau khi bấm Save
+        try:
+            switches_after = driver.find_elements(By.CSS_SELECTOR, "[role='dialog'] input[role='switch'], input[role='switch']")
+            if switches_after:
+                sw_after = switches_after[0]
+                sw_on = bool(
+                    sw_after.is_selected()
+                    or sw_after.get_attribute("checked") == "true"
+                    or sw_after.get_attribute("aria-checked") == "true"
+                )
+                if not sw_on:
+                    logger.error("❌ Công tắc 'Enable forwarding' vẫn đang tắt sau khi bấm Save")
+                    return ""
+            val_after = (fwd_input.get_attribute("value") or "").strip().lower()
+            if val_after and val_after != forward_email.lower():
+                logger.error(f"❌ Địa chỉ Forwarding sau khi lưu không khớp ('{val_after}' != '{forward_email}')")
+                return ""
+        except Exception:
+            pass
 
         if _is_fvia_domain(target_dom):
             try:
@@ -2893,7 +2911,7 @@ def replace_hotmail_recovery_email(
     recovery_email: str = "",
     current_password: str = "",
     new_hotmail_pass: str = "",
-    target_domain: str = TEMPMAIL_DOMAIN,
+    target_domain: str = "",
 ) -> bool:
     """
     Thay đổi email khôi phục của Hotmail sang <prefix>@<target_domain>
@@ -3116,8 +3134,20 @@ def replace_hotmail_recovery_email(
 
             min_mail_id = 0
             fvia_seen_ids = set()
+            boxnt_seen_ids = set()
+            getnada_seen_ids = set()
             if _is_fvia_domain(target_dom):
                 fvia_seen_ids = _get_existing_fviainboxes_ids(prefix, domain=target_dom)
+            elif _is_boxnt_domain(target_dom):
+                try:
+                    boxnt_seen_ids = _get_existing_boxnt_ids(prefix)
+                except Exception as exc:
+                    logger.debug(f"Không lấy được danh sách mail boxnt cũ: {exc}")
+            elif _is_getnada_domain(target_dom):
+                try:
+                    getnada_seen_ids = _get_existing_getnada_ids(prefix, domain=target_dom)
+                except Exception as exc:
+                    logger.debug(f"Không lấy được danh sách mail getnada cũ: {exc}")
             else:
                 min_mail_id = _get_latest_tempmail_id(prefix)
             safe_click(email_inp, delay=0.3)
@@ -3166,6 +3196,14 @@ def replace_hotmail_recovery_email(
             if _is_fvia_domain(target_dom):
                 code = _fetch_code_from_fviainboxes(
                     driver, prefix, domain=target_dom, seen_ids=fvia_seen_ids, timeout=90
+                )
+            elif _is_boxnt_domain(target_dom):
+                code = _fetch_code_from_boxnt(
+                    driver, prefix, domain=target_dom, seen_ids=boxnt_seen_ids, timeout=90
+                )
+            elif _is_getnada_domain(target_dom):
+                code = _fetch_code_from_getnada(
+                    driver, prefix, domain=target_dom, seen_ids=getnada_seen_ids, timeout=90
                 )
             else:
                 code = _fetch_code_from_tempmail(driver, prefix, min_id=min_mail_id, timeout=90)

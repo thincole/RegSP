@@ -2,29 +2,42 @@
 Bước 1: Tự động đăng nhập Facebook trên Tab 1.
 Phải thành công mới được chuyển sang bước tiếp theo.
 """
+import html
 import re
 import time
 import requests
 
+from selenium.common.exceptions import StaleElementReferenceException
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.common.by import By
 from selenium.webdriver.common.keys import Keys
 
 import config
-from modules import omocaptcha_api
 from modules.totp_generator import generate_2fa_code, get_remaining_seconds
 from utils.logger import get_logger
 from utils.wait_helpers import (
-    wait_for_element, wait_for_page_load, safe_click, safe_send_keys,
+    wait_for_element, wait_for_page_load, safe_click, safe_send_keys, zero_implicit_wait,
 )
 from utils.error_handler import (
     LoginFailedError,
+    FacebookCaptchaError,
+    FacebookLockedError,
     BrowserClosedError,
     is_browser_closed_exception,
     check_browser_alive,
 )
+from utils.chrome_save_password import click_chrome_save_password
 
 logger = get_logger()
+
+
+def _is_displayed_safe(el) -> bool:
+    try:
+        return bool(el.is_displayed())
+    except StaleElementReferenceException:
+        return False
+    except Exception:
+        return False
 
 
 def _has_c_user_cookie(driver: WebDriver) -> bool:
@@ -33,8 +46,11 @@ def _has_c_user_cookie(driver: WebDriver) -> bool:
         for cookie in driver.get_cookies():
             if cookie.get("name") == "c_user" and cookie.get("value"):
                 return True
-    except Exception:
-        pass
+    except BrowserClosedError:
+        raise
+    except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
     return False
 
 
@@ -53,6 +69,8 @@ def _dismiss_automated_behavior_warning(driver: WebDriver) -> bool:
             "601051028565049" in cur_url
             or "hành vi tự động" in body_txt
             or "automated behavior" in body_txt
+            or "perilaku otomatis" in body_txt
+            or "tingkah laku automatik" in body_txt
             or "temporarily restricted or permanently disabled" in body_txt
         )
         if not is_auto_warning:
@@ -60,10 +78,13 @@ def _dismiss_automated_behavior_warning(driver: WebDriver) -> bool:
 
         logger.info("⚠️ Phát hiện cảnh báo 'hành vi tự động' (checkpoint 601051028565049) -> Tự động bấm 'Bỏ qua' / 'Dismiss'...")
         dismiss_xp = (
-            "//*[@role='button'][normalize-space()='Bỏ qua' or normalize-space()='Dismiss' or normalize-space()='Continue' or normalize-space()='Tiếp tục'] | "
-            "//span[normalize-space()='Bỏ qua' or normalize-space()='Dismiss' or normalize-space()='Continue' or normalize-space()='Tiếp tục']/ancestor::*[@role='button' or self::button][1] | "
-            "//button[normalize-space()='Bỏ qua' or normalize-space()='Dismiss' or normalize-space()='Continue' or normalize-space()='Tiếp tục'] | "
-            "//div[@role='button'][contains(., 'Bỏ qua') or contains(., 'Dismiss')]"
+            "//*[@role='button'][normalize-space()='Bỏ qua' or normalize-space()='Dismiss' or normalize-space()='Abaikan' "
+            "or normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Lanjutkan' or normalize-space()='Teruskan'] | "
+            "//span[normalize-space()='Bỏ qua' or normalize-space()='Dismiss' or normalize-space()='Abaikan' "
+            "or normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Lanjutkan' or normalize-space()='Teruskan']/ancestor::*[@role='button' or self::button][1] | "
+            "//button[normalize-space()='Bỏ qua' or normalize-space()='Dismiss' or normalize-space()='Abaikan' "
+            "or normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Lanjutkan' or normalize-space()='Teruskan'] | "
+            "//div[@role='button'][contains(., 'Bỏ qua') or contains(., 'Dismiss') or contains(., 'Abaikan')]"
         )
         for _ in range(8):
             els = [e for e in driver.find_elements(By.XPATH, dismiss_xp) if e.is_displayed()]
@@ -105,43 +126,316 @@ def _check_already_logged_in(driver: WebDriver) -> bool:
     return False
 
 
+_FB_EXPLICIT_CAPTCHA_PHRASES = (
+    # English
+    "security check",
+    "confirm you're human",
+    "confirm you’re human",
+    "verify that you are human",
+    "confirm you are not a robot",
+    "i'm not a robot",
+    "i’m not a robot",
+    "enter the characters",
+    "type the characters",
+    "enter the code you see",
+    "enter the code from the image",
+    "select all images",
+    "audio challenge",
+    "try another image",
+    "try another code",
+    "can't read",
+    "cannot read",
+    "hear the code",
+    "generate a new code",
+    # Vietnamese
+    "nhập các ký tự",
+    "nhập mã bạn thấy",
+    "nhập mã trong hình",
+    "không đọc được",
+    "xác nhận bạn là người thật",
+    "xác nhận không phải rô-bốt",
+    "tôi không phải là người máy",
+    "kiểm tra bảo mật",
+    "chọn tất cả hình ảnh",
+    # Indonesian
+    "konfirmasi bahwa anda manusia",
+    "konfirmasi anda manusia",
+    "pastikan anda manusia",
+    "saya bukan robot",
+    "bukan robot",
+    "masukkan karakter",
+    "masukkan teks",
+    "masukkan kode yang anda lihat",
+    "kode yang anda lihat",
+    "tidak dapat membaca",
+    "pemeriksaan keamanan",
+    "pilih semua gambar",
+    "coba gambar lain",
+    "dengarkan kode",
+    # Malay
+    "sahkan bahawa anda manusia",
+    "sahkan anda manusia",
+    "masukkan aksara",
+    "pemeriksaan keselamatan",
+    "pilih semua imej",
+    # Tagalog
+    "kumpirmahing tao ka",
+    "hindi ako robot",
+    "ilagay ang mga karakter",
+    # Polish
+    "potwierdź, że jesteś człowiekiem",
+    "nie jestem robotem",
+    "wpisz znaki",
+    "wpisz kod z obrazka",
+    "zaznacz wszystkie obrazy",
+)
+
+_FB_SOFT_PREAUTH_CAPTCHA_PHRASES = (
+    "matchkey",
+    "recaptcha enterprise",
+    "combat harmful conduct",
+    "chống lại hành vi có hại",
+    "zwalczamy przypadki szkodliwego zachowania",
+)
+
+_FB_CONFIRM_FALLBACK_PHRASES = (
+    "confirm your identity",
+    "help us confirm it's you",
+    "help us confirm it’s you",
+    "bantu kami mengonfirmasi bahwa ini anda",
+    "konfirmasi identitas anda",
+    "xác nhận danh tính",
+    "pomóż nam potwierdzić, że to ty",
+    "potwierdź swoją tożsamość",
+)
+
+_FB_2FA_PHRASES = (
+    # English
+    "go to your authentication app",
+    "authentication app",
+    "enter the 6-digit code",
+    "6-digit code",
+    "two-factor authentication",
+    "check your notifications on another device",
+    "waiting for approval",
+    "choose a way to confirm it's you",
+    "choose a way to confirm it’s you",
+    "choose a way to confirm",
+    "try another way",
+    "trust this device",
+    "login code",
+    "code generator",
+    "google authenticator",
+    "duo mobile",
+    # Vietnamese
+    "kiểm tra thông báo trên thiết bị khác",
+    "đang chờ phê duyệt",
+    "mã xác thực",
+    "ứng dụng xác thực",
+    "mã 6 chữ số",
+    "mã gồm 6 chữ số",
+    "xác thực 2 yếu tố",
+    "xác thực hai yếu tố",
+    "chọn cách xác nhận",
+    "thử cách khác",
+    "tin cậy thiết bị này",
+    "mã đăng nhập",
+    # Indonesian
+    "buka aplikasi autentikasi",
+    "aplikasi autentikasi",
+    "masukkan kode 6 digit",
+    "kode 6 digit",
+    "autentikasi dua faktor",
+    "periksa notifikasi",
+    "di perangkat lain",
+    "menunggu persetujuan",
+    "pilih cara untuk mengonfirmasi",
+    "coba cara lain",
+    "percayai perangkat ini",
+    "kode login",
+    "kode masuk",
+    "kode autentikasi",
+    "masukkan kode dari aplikasi",
+    # Malay
+    "buka aplikasi pengesahan",
+    "aplikasi pengesahan",
+    "masukkan kod 6 digit",
+    "kod 6 digit",
+    "pengesahan dua faktor",
+    "semak pemberitahuan",
+    "pada peranti lain",
+    "menunggu kelulusan",
+    "pilih cara untuk mengesahkan",
+    "cuba cara lain",
+    "percayai peranti ini",
+    "kod log masuk",
+    # Tagalog
+    "6-digit na code",
+    "two-factor",
+    "subukan ang ibang paraan",
+    "pagkatiwalaan ang device na ito",
+    # Polish
+    "aplikacja uwierzytelniająca",
+    "aplikacji uwierzytelniającej",
+    "uwierzytelnianie dwuskładnikowe",
+    "6-cyfrowy kod",
+    "kod logowania",
+    "kod uwierzytelniający",
+    "wypróbuj inny sposób",
+    "zaufaj temu urządzeniu",
+    "sprawdź powiadomienia na innym urządzeniu",
+    "oczekiwanie na zatwierdzenie",
+    "wybierz sposób potwierdzenia",
+)
+
+
+def _iframe_is_visually_significant(driver: WebDriver, iframe, min_w: int = 80, min_h: int = 50) -> bool:
+    """Kiểm tra iframe thật sự hiển thị với kích thước đủ lớn (loại trừ iframe ẩn/1x1/offscreen)."""
+    try:
+        if not iframe.is_displayed():
+            return False
+        rect = driver.execute_script(
+            "const r = arguments[0].getBoundingClientRect();"
+            "return {w: Math.round(r.width || 0), h: Math.round(r.height || 0)};",
+            iframe,
+        ) or {}
+        return int(rect.get("w", 0)) >= min_w and int(rect.get("h", 0)) >= min_h
+    except StaleElementReferenceException:
+        return False
+    except Exception:
+        return False
+
+
+def _detect_explicit_fb_captcha(driver: WebDriver, body_text: str = "") -> str:
+    """
+    Phát hiện dấu hiệu CAPTCHA trực quan rõ ràng (iframe captcha thực sự, ảnh captcha tfbimage,
+    hoặc text xác minh người thật). KHÔNG tính riêng `referer_frame` ẩn/nhỏ hay silent pre-auth
+    để tránh nhận nhầm màn hình nhập mã 2FA (hoặc đang tự chuyển sang 2FA) thành Captcha FB.
+    Trả về chuỗi lý do nếu chắc chắn là Captcha, ngược lại "".
+    """
+    with zero_implicit_wait(driver):
+        try:
+            for iframe in driver.find_elements(By.TAG_NAME, "iframe"):
+                try:
+                    src = (iframe.get_attribute("src") or "").lower()
+                    if not any(k in src for k in ("captcha", "recaptcha", "hcaptcha", "arkose", "funcaptcha")):
+                        continue
+                    if _iframe_is_visually_significant(driver, iframe, min_w=80, min_h=50):
+                        return f"Iframe captcha ({src[:45]})"
+                except StaleElementReferenceException:
+                    continue
+
+            for img in driver.find_elements(By.TAG_NAME, "img"):
+                try:
+                    if not img.is_displayed():
+                        continue
+                    src = (img.get_attribute("src") or "").lower()
+                    alt = (img.get_attribute("alt") or "").lower()
+                    if "tfbimage" in src or "/captcha/" in src or "captcha_img" in src or "captcha" in alt:
+                        return f"Ảnh captcha ({src[:45] or alt[:30]})"
+                except StaleElementReferenceException:
+                    continue
+        except BrowserClosedError:
+            raise
+        except Exception as e:
+            if is_browser_closed_exception(e):
+                raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
+
+    body_low = (body_text or "").lower()
+    if body_low:
+        for kw in _FB_EXPLICIT_CAPTCHA_PHRASES:
+            if kw in body_low:
+                return f"Text chứa '{kw}'"
+    return ""
+
+
+def _detect_soft_fb_captcha_frame(driver: WebDriver, body_text: str = "") -> str:
+    """
+    Phát hiện iframe `common/referer_frame` (MatchKey / reCAPTCHA Enterprise) sau khi trang đã
+    chờ ổn định xong mà KHÔNG tự chuyển sang 2FA và KHÔNG có dấu hiệu 2FA.
+    """
+    with zero_implicit_wait(driver):
+        try:
+            for iframe in driver.find_elements(By.TAG_NAME, "iframe"):
+                try:
+                    src = (iframe.get_attribute("src") or "").lower()
+                    if "referer_frame" in src and _iframe_is_visually_significant(driver, iframe, min_w=100, min_h=80):
+                        return f"Iframe captcha ({src[:45]})"
+                except StaleElementReferenceException:
+                    continue
+        except BrowserClosedError:
+            raise
+        except Exception as e:
+            if is_browser_closed_exception(e):
+                raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
+
+    body_low = (body_text or "").lower()
+    if body_low:
+        for kw in _FB_SOFT_PREAUTH_CAPTCHA_PHRASES:
+            if kw in body_low:
+                return f"Text chứa '{kw}'"
+    return ""
+
+
 def _is_2fa_page(driver: WebDriver) -> bool:
     """
     Kiểm tra xem trang hiện tại có phải là màn hình nhập mã 2FA, chờ phê duyệt thiết bị (Try another way),
-    hoặc Remember Browser của Facebook hay không (để không bị nhầm với màn hình Captcha pre_authentication).
+    hoặc Remember Browser của Facebook hay không (hỗ trợ EN / VI / ID / MS / TL / PL).
     """
-    driver.implicitly_wait(0)
-    try:
-        cur_url = (driver.current_url or "").lower()
-        if "two_step_verification/two_factor" in cur_url or "flow=two_factor" in cur_url or "two_factor/remember_browser" in cur_url:
-            return True
-        if driver.find_elements(By.CSS_SELECTOR, "#approvals_code, input[name='approvals_code'], input[autocomplete='one-time-code']"):
-            return True
-        body_txt = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").lower()
-        two_fa_phrases = (
-            "go to your authentication app",
-            "enter the 6-digit code",
-            "two-factor authentication",
-            "check your notifications on another device",
-            "waiting for approval",
-            "choose a way to confirm it's you",
-            "choose a way to confirm it’s you",
-            "kiểm tra thông báo trên thiết bị khác",
-            "đang chờ phê duyệt",
-            "mã xác thực",
-            "ứng dụng xác thực",
-            "trust this device",
-            "tin cậy thiết bị này",
-        )
-        if any(p in body_txt for p in two_fa_phrases):
-            return True
-    except Exception:
-        pass
-    finally:
+    with zero_implicit_wait(driver):
         try:
-            driver.implicitly_wait(5)
-        except Exception:
-            pass
+            cur_url = (driver.current_url or "").lower()
+            body_txt = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").lower()
+
+            # Nếu có ảnh/iframe/text CAPTCHA rõ ràng thì KHÔNG phải trang 2FA
+            if _detect_explicit_fb_captcha(driver, body_text=body_txt):
+                return False
+
+            if "two_step_verification/two_factor" in cur_url or "flow=two_factor" in cur_url or "two_factor/remember_browser" in cur_url:
+                return True
+            if [
+                e for e in driver.find_elements(
+                    By.CSS_SELECTOR, "#approvals_code, input[name='approvals_code'], input[autocomplete='one-time-code']"
+                )
+                if _is_displayed_safe(e)
+            ]:
+                return True
+            if any(p in body_txt for p in _FB_2FA_PHRASES):
+                return True
+
+            # Fallback trên URL two_step_verification (kể cả flow=pre_authentication):
+            # nếu có ô nhập mã 6 số hiển thị và KHÔNG có dấu hiệu captcha/confirm -> là màn hình nhập mã 2FA
+            if "two_step_verification" in cur_url and not any(p in body_txt for p in _FB_CONFIRM_FALLBACK_PHRASES):
+                code_inputs = [
+                    e for e in driver.find_elements(
+                        By.CSS_SELECTOR,
+                        "input[type='text']:not([name='email']):not([name='pass']), input[type='tel'], input[type='number']",
+                    )
+                    if _is_displayed_safe(e)
+                ]
+                if code_inputs:
+                    inp = code_inputs[0]
+                    hint = " ".join(
+                        filter(
+                            None,
+                            [
+                                inp.get_attribute("placeholder") or "",
+                                inp.get_attribute("aria-label") or "",
+                                inp.get_attribute("name") or "",
+                                inp.get_attribute("maxlength") or "",
+                            ],
+                        )
+                    ).lower()
+                    if (
+                        any(k in hint for k in ("code", "kode", "kod", "mã", "otp", "auth", "6", "8"))
+                        or ("6" in body_txt and any(k in body_txt for k in ("digit", "cyfrow", "chữ số", "code", "kode", "kod", "mã")))
+                    ):
+                        return True
+        except BrowserClosedError:
+            raise
+        except Exception as e:
+            if is_browser_closed_exception(e):
+                raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
     return False
 
 
@@ -153,27 +447,38 @@ def _handle_post_2fa_prompts(driver: WebDriver) -> None:
     2. Màn hình 'You’re logged in. Trust this device?' (two_factor/remember_browser) -> Bấm 'Trust this device'.
     3. Hộp thoại 'Remember Password' trên trang chủ Facebook -> Bấm 'OK'.
     """
-    close_xp = "//*[@role='button' and (@aria-label='Close' or @aria-label='Đóng')]"
+    close_xp = "//*[@role='button' and (@aria-label='Close' or @aria-label='Đóng' or @aria-label='Tutup' or @aria-label='Isara' or @aria-label='Zamknij')]"
     trust_xp = (
         "//*[@role='button'][normalize-space()='Trust this device' or normalize-space()='Tin cậy thiết bị này' "
-        "or normalize-space()='Save browser' or normalize-space()='Lưu trình duyệt'] | "
+        "or normalize-space()='Percayai perangkat ini' or normalize-space()='Percayai peranti ini' "
+        "or normalize-space()='Zaufaj temu urządzeniu' or normalize-space()='Zapisz przeglądarkę' "
+        "or normalize-space()='Save browser' or normalize-space()='Lưu trình duyệt' "
+        "or normalize-space()='Simpan browser' or normalize-space()='Simpan pelayar'] | "
         "//span[normalize-space()='Trust this device' or normalize-space()='Tin cậy thiết bị này' "
-        "or normalize-space()='Save browser' or normalize-space()='Lưu trình duyệt']/ancestor::*[@role='button'][1] | "
-        "//button[contains(., 'Trust this device') or contains(., 'Save browser') or contains(., 'Continue')]"
+        "or normalize-space()='Percayai perangkat ini' or normalize-space()='Percayai peranti ini' "
+        "or normalize-space()='Zaufaj temu urządzeniu' or normalize-space()='Zapisz przeglądarkę' "
+        "or normalize-space()='Save browser' or normalize-space()='Lưu trình duyệt' "
+        "or normalize-space()='Simpan browser' or normalize-space()='Simpan pelayar']/ancestor::*[@role='button'][1] | "
+        "//button[contains(., 'Trust this device') or contains(., 'Percayai perangkat ini') "
+        "or contains(., 'Zaufaj temu urządzeniu') or contains(., 'Kontynuuj') "
+        "or contains(., 'Save browser') or contains(., 'Simpan browser') or contains(., 'Continue') or contains(., 'Lanjutkan')]"
     )
     ok_xp = (
-        "//*[@role='button'][normalize-space()='OK'] | "
-        "//span[normalize-space()='OK']/ancestor::*[@role='button'][1] | "
-        "//button[normalize-space()='OK']"
+        "//*[@role='button'][normalize-space()='OK' or normalize-space()='Oke'] | "
+        "//span[normalize-space()='OK' or normalize-space()='Oke']/ancestor::*[@role='button'][1] | "
+        "//button[normalize-space()='OK' or normalize-space()='Oke']"
     )
 
     driver.implicitly_wait(0)
     try:
         for _ in range(10):
             _dismiss_automated_behavior_warning(driver)
+            click_chrome_save_password(driver)
             driver.implicitly_wait(0)
 
             cur_u = (driver.current_url or "").lower()
+            if _is_fb_disabled_checkpoint(cur_u, ""):
+                break
 
             # 1. Đóng popup "You're back on Facebook" bằng nút X (aria-label='Close') nếu có
             els = [e for e in driver.find_elements(By.XPATH, close_xp) if e.is_displayed()]
@@ -202,6 +507,8 @@ def _handle_post_2fa_prompts(driver: WebDriver) -> None:
 
             # Nếu đã nhận c_user và đã vào trang chủ Facebook (không còn ở trang trung gian) -> thoát ngay!
             cur_u = (driver.current_url or "").lower()
+            if _is_fb_disabled_checkpoint(cur_u, ""):
+                break
             if _has_c_user_cookie(driver) and not any(
                 k in cur_u for k in ("two_step_verification", "remember_browser", "checkpoint", "login")
             ):
@@ -272,7 +579,11 @@ def _click_login_button(driver: WebDriver) -> bool:
         time.sleep(3)
         logger.info("✅ Đã nhấn Enter để đăng nhập")
         return True
+    except BrowserClosedError:
+        raise
     except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
         logger.warning(f"Enter trên password thất bại: {e}")
 
     # Cách 2: JavaScript click input[type=submit]
@@ -282,7 +593,11 @@ def _click_login_button(driver: WebDriver) -> bool:
         time.sleep(3)
         logger.info("✅ Đã click Login (JavaScript)")
         return True
+    except BrowserClosedError:
+        raise
     except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
         logger.warning(f"JS click submit thất bại: {e}")
 
     # Cách 3: Nhấn Enter trên ô email
@@ -292,8 +607,11 @@ def _click_login_button(driver: WebDriver) -> bool:
         time.sleep(3)
         logger.info("✅ Đã nhấn Enter (email) để đăng nhập")
         return True
-    except Exception:
-        pass
+    except BrowserClosedError:
+        raise
+    except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
 
     logger.error("Không thể đăng nhập Facebook")
     return False
@@ -324,18 +642,33 @@ def _switch_to_auth_app_if_needed(driver: WebDriver) -> bool:
             or "waiting for approval" in body_txt
             or "kiểm tra thông báo trên thiết bị khác" in body_txt
             or "đang chờ phê duyệt" in body_txt
+            or "periksa notifikasi" in body_txt
+            or "menunggu persetujuan" in body_txt
+            or "semak pemberitahuan" in body_txt
+            or "menunggu kelulusan" in body_txt
             or "choose a way to confirm" in body_txt
             or "chọn cách xác nhận" in body_txt
+            or "pilih cara untuk mengonfirmasi" in body_txt
+            or "pilih cara untuk mengesahkan" in body_txt
+            or "sprawdź powiadomienia" in body_txt
+            or "oczekiwanie na zatwierdzenie" in body_txt
+            or "wybierz sposób potwierdzenia" in body_txt
         )
         if not needs_switch:
             return False
 
-        # Bước 1: Nếu chưa mở hộp thoại chọn phương thức, bấm "Try another way" / "Thử cách khác"
+        # Bước 1: Nếu chưa mở hộp thoại chọn phương thức, bấm "Try another way" / "Thử cách khác" / "Coba cara lain" / "Wypróbuj inny sposób"
         try_another_xpaths = [
-            "//*[@role='button'][normalize-space()='Try another way' or normalize-space()='Thử cách khác' or normalize-space()='Choose another way']",
-            "//span[normalize-space()='Try another way' or normalize-space()='Thử cách khác' or normalize-space()='Choose another way']/ancestor::*[@role='button' or self::button][1]",
-            "//div[@role='button'][contains(., 'Try another way') or contains(., 'Thử cách khác')]",
-            "//button[contains(., 'Try another way') or contains(., 'Thử cách khác')]",
+            "//*[@role='button'][normalize-space()='Try another way' or normalize-space()='Thử cách khác' "
+            "or normalize-space()='Choose another way' or normalize-space()='Coba cara lain' "
+            "or normalize-space()='Cuba cara lain' or normalize-space()='Subukan ang ibang paraan' "
+            "or normalize-space()='Wypróbuj inny sposób']",
+            "//span[normalize-space()='Try another way' or normalize-space()='Thử cách khác' "
+            "or normalize-space()='Choose another way' or normalize-space()='Coba cara lain' "
+            "or normalize-space()='Cuba cara lain' or normalize-space()='Subukan ang ibang paraan' "
+            "or normalize-space()='Wypróbuj inny sposób']/ancestor::*[@role='button' or self::button][1]",
+            "//div[@role='button'][contains(., 'Try another way') or contains(., 'Thử cách khác') or contains(., 'Coba cara lain') or contains(., 'Cuba cara lain') or contains(., 'Wypróbuj inny sposób')]",
+            "//button[contains(., 'Try another way') or contains(., 'Thử cách khác') or contains(., 'Coba cara lain') or contains(., 'Cuba cara lain') or contains(., 'Wypróbuj inny sposób')]",
         ]
         clicked_try_another = False
         for xp in try_another_xpaths:
@@ -348,13 +681,18 @@ def _switch_to_auth_app_if_needed(driver: WebDriver) -> bool:
                 clicked_try_another = True
                 break
 
-        # Bước 2: Trong hộp thoại "Choose a way to confirm it's you", chọn "Authentication app" / "Ứng dụng xác thực"
+        # Bước 2: Trong hộp thoại "Choose a way to confirm it's you", chọn "Authentication app" / "Ứng dụng xác thực" / "Aplikasi autentikasi" / "Aplikacja uwierzytelniająca"
         auth_app_xpaths = [
-            "//div[@role='dialog']//*[normalize-space()='Authentication app' or normalize-space()='Ứng dụng xác thực']/ancestor::label[1]",
-            "//div[@role='dialog']//*[normalize-space()='Authentication app' or normalize-space()='Ứng dụng xác thực']/ancestor::*[@role='radio' or @role='button' or @tabindex='0'][1]",
-            "//div[@role='dialog']//*[contains(text(), 'Authentication app') or contains(text(), 'Ứng dụng xác thực') or contains(text(), 'authentication app')]",
-            "//*[normalize-space()='Authentication app' or normalize-space()='Ứng dụng xác thực']/ancestor::label[1]",
-            "//*[normalize-space()='Authentication app' or normalize-space()='Ứng dụng xác thực']",
+            "//div[@role='dialog']//*[normalize-space()='Authentication app' or normalize-space()='Ứng dụng xác thực' "
+            "or normalize-space()='Aplikasi autentikasi' or normalize-space()='Aplikasi pengesahan' or normalize-space()='Aplikacja uwierzytelniająca']/ancestor::label[1]",
+            "//div[@role='dialog']//*[normalize-space()='Authentication app' or normalize-space()='Ứng dụng xác thực' "
+            "or normalize-space()='Aplikasi autentikasi' or normalize-space()='Aplikasi pengesahan' or normalize-space()='Aplikacja uwierzytelniająca']/ancestor::*[@role='radio' or @role='button' or @tabindex='0'][1]",
+            "//div[@role='dialog']//*[contains(text(), 'Authentication app') or contains(text(), 'Ứng dụng xác thực') "
+            "or contains(text(), 'authentication app') or contains(text(), 'Aplikasi autentikasi') or contains(text(), 'Aplikasi pengesahan') or contains(text(), 'Aplikacja uwierzytelniająca')]",
+            "//*[normalize-space()='Authentication app' or normalize-space()='Ứng dụng xác thực' "
+            "or normalize-space()='Aplikasi autentikasi' or normalize-space()='Aplikasi pengesahan' or normalize-space()='Aplikacja uwierzytelniająca']/ancestor::label[1]",
+            "//*[normalize-space()='Authentication app' or normalize-space()='Ứng dụng xác thực' "
+            "or normalize-space()='Aplikasi autentikasi' or normalize-space()='Aplikasi pengesahan' or normalize-space()='Aplikacja uwierzytelniająca']",
         ]
         selected_auth_app = False
         for _ in range(3):
@@ -376,12 +714,12 @@ def _switch_to_auth_app_if_needed(driver: WebDriver) -> bool:
         if not (clicked_try_another or selected_auth_app):
             return False
 
-        # Bước 3: Bấm nút "Continue" / "Tiếp tục" trong hộp thoại
+        # Bước 3: Bấm nút "Continue" / "Tiếp tục" / "Lanjutkan" / "Teruskan" / "Kontynuuj" trong hộp thoại
         continue_xpaths = [
-            "//div[@role='dialog']//*[@role='button'][normalize-space()='Continue' or normalize-space()='Tiếp tục']",
-            "//div[@role='dialog']//span[normalize-space()='Continue' or normalize-space()='Tiếp tục']/ancestor::*[@role='button' or self::button][1]",
-            "//*[@role='button'][normalize-space()='Continue' or normalize-space()='Tiếp tục']",
-            "//span[normalize-space()='Continue' or normalize-space()='Tiếp tục']/ancestor::*[@role='button' or self::button][1]",
+            "//div[@role='dialog']//*[@role='button'][normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Lanjutkan' or normalize-space()='Teruskan' or normalize-space()='Magpatuloy' or normalize-space()='Kontynuuj']",
+            "//div[@role='dialog']//span[normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Lanjutkan' or normalize-space()='Teruskan' or normalize-space()='Magpatuloy' or normalize-space()='Kontynuuj']/ancestor::*[@role='button' or self::button][1]",
+            "//*[@role='button'][normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Lanjutkan' or normalize-space()='Teruskan' or normalize-space()='Magpatuloy' or normalize-space()='Kontynuuj']",
+            "//span[normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Lanjutkan' or normalize-space()='Teruskan' or normalize-space()='Magpatuloy' or normalize-space()='Kontynuuj']/ancestor::*[@role='button' or self::button][1]",
         ]
         for xp in continue_xpaths:
             els = [e for e in driver.find_elements(By.XPATH, xp) if e.is_displayed()]
@@ -414,12 +752,16 @@ def _handle_2fa(driver: WebDriver, fb_2fa_secret: str) -> bool:
         _handle_post_2fa_prompts(driver)
         return True
 
+    if not _is_2fa_page(driver):
+        logger.info("Không phát hiện yêu cầu 2FA")
+        return True
+
     # Nếu Facebook hiện màn hình "Check your notifications on another device" -> bấm "Try another way" -> chọn "Authentication app" -> "Continue"
     _switch_to_auth_app_if_needed(driver)
 
     two_fa_css = (
         "#approvals_code, input[name='approvals_code'], input[autocomplete='one-time-code'], "
-        "input[type='text']:not([name='email']), input[type='tel'], input[type='number']"
+        "input[type='text']:not([name='email']):not([name='pass']), input[type='tel'], input[type='number']"
     )
 
     code_input = wait_for_element(driver, By.CSS_SELECTOR, two_fa_css, timeout=4, condition="visible")
@@ -429,10 +771,21 @@ def _handle_2fa(driver: WebDriver, fb_2fa_secret: str) -> bool:
         code_input = wait_for_element(driver, By.CSS_SELECTOR, two_fa_css, timeout=4, condition="visible")
 
     if not code_input:
-        logger.info("Không phát hiện yêu cầu 2FA")
-        return True
+        if not _is_2fa_page(driver):
+            return True
+        logger.warning("Trang 2FA nhưng không tìm thấy ô nhập mã 6 số")
+        return False
 
     if not fb_2fa_secret:
+        wait_s = int(getattr(config, "CAPTCHA_TIMEOUT", 60) or 60)
+        logger.warning(f"⚠️ Facebook yêu cầu 2FA nhưng thiếu secret key -> chờ nhập tay tối đa {wait_s}s...")
+        t0 = time.time()
+        while time.time() - t0 < wait_s:
+            time.sleep(3)
+            check_browser_alive(driver)
+            if _has_c_user_cookie(driver) and not _is_2fa_page(driver):
+                _handle_post_2fa_prompts(driver)
+                return True
         logger.error("Facebook yêu cầu 2FA nhưng không có secret key")
         return False
 
@@ -445,15 +798,18 @@ def _handle_2fa(driver: WebDriver, fb_2fa_secret: str) -> bool:
         time.sleep(remaining + 1)
 
     code = generate_2fa_code(fb_2fa_secret)
-    logger.info(f"Mã 2FA: {code}")
+    logger.info("Đã tạo mã 2FA Facebook")
 
     if not safe_send_keys(code_input, code, delay=1.0):
         return False
 
-    # Submit: hỗ trợ cả thẻ <div role="button">Continue</div> trên giao diện mới và button[type='submit'] cũ
+    # Submit: hỗ trợ cả thẻ <div role="button">Continue/Lanjutkan/Kontynuuj</div> trên giao diện mới và button[type='submit'] cũ
     submit_xp = (
-        "//*[@role='button'][normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Submit'] | "
-        "//span[normalize-space()='Continue' or normalize-space()='Tiếp tục']/ancestor::*[@role='button'][1] | "
+        "//*[@role='button'][normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Submit' "
+        "or normalize-space()='Lanjutkan' or normalize-space()='Kirim' or normalize-space()='Teruskan' "
+        "or normalize-space()='Magpatuloy' or normalize-space()='Kontynuuj' or normalize-space()='Wyślij'] | "
+        "//span[normalize-space()='Continue' or normalize-space()='Tiếp tục' or normalize-space()='Lanjutkan' "
+        "or normalize-space()='Teruskan' or normalize-space()='Magpatuloy' or normalize-space()='Kontynuuj']/ancestor::*[@role='button'][1] | "
         "//button[@type='submit' or @id='checkpointSubmitButton']"
     )
     submit_btn = wait_for_element(driver, By.XPATH, submit_xp, timeout=4, condition="clickable")
@@ -472,185 +828,198 @@ def _handle_2fa(driver: WebDriver, fb_2fa_secret: str) -> bool:
     return True
 
 
-def _try_auto_solve_fb_captcha(driver: WebDriver, reason: str = "") -> bool:
-    """
-    Thử giải FunCaptcha (Arkose Labs) của Facebook bằng OMOCaptcha.
+def _is_fb_disabled_checkpoint(current_url: str, body_text: str) -> bool:
+    """Nhận diện tài khoản Facebook bị khóa / vô hiệu hóa (/checkpoint/disabled, 282...)."""
+    url_low = (current_url or "").lower()
+    if (
+        "1501092823525282" in url_low
+        or "/checkpoint/disabled" in url_low
+        or "disabled_checkpoint" in url_low
+    ):
+        return True
+    body_low = (body_text or "").lower()
+    disabled_phrases = (
+        # Vietnamese
+        "chúng tôi đã vô hiệu hóa tài khoản của bạn",
+        "tài khoản của bạn đã bị vô hiệu hóa",
+        "chúng tôi đã đình chỉ tài khoản của bạn",
+        "tài khoản của bạn đã bị đình chỉ",
+        "tài khoản của bạn bị đình chỉ",
+        # English
+        "we disabled your account",
+        "your account has been disabled",
+        "we suspended your account",
+        "your account has been suspended",
+        "account disabled",
+        # Indonesian
+        "kami menonaktifkan akun anda",
+        "akun anda telah dinonaktifkan",
+        "kami menangguhkan akun anda",
+        "akun anda telah ditangguhkan",
+        "akun anda ditangguhkan",
+        # Malay
+        "kami telah melumpuhkan akaun anda",
+        "akaun anda telah dilumpuhkan",
+        "kami menggantung akaun anda",
+        "akaun anda telah digantung",
+        # Polish
+        "wyłączyliśmy twoje konto",
+        "twoje konto zostało wyłączone",
+        "zawiesiliśmy twoje konto",
+        "twoje konto zostało zawieszone",
+    )
+    return any(p in body_low for p in disabled_phrases)
 
-    Chỉ chạy khi đã bật OMOCaptcha + có API key + thực sự có iframe challenge.
-    Trả True nếu challenge đã được xử lý (luồng gọi tự kiểm tra lại trạng thái trang).
-    """
-    if not omocaptcha_api.is_enabled():
-        return False
-    if not bool(getattr(config, "OMO_FB_ENABLED", True)):
-        return False
 
+def _check_fb_disabled_or_raise(driver: WebDriver) -> None:
+    """Nếu đang ở màn hình FB bị vô hiệu hóa / đình chỉ -> raise FacebookLockedError ngay."""
     try:
-        from modules.facebook_captcha_solver import (
-            solve_facebook_funcaptcha,
-            is_funcaptcha_present,
-        )
-    except Exception as e:
-        logger.error(f"❌ Không nạp được module giải FunCaptcha Facebook: {e}")
-        return False
-
-    try:
-        if not is_funcaptcha_present(driver):
-            return False
-    except (BrowserClosedError, LoginFailedError):
+        cur_url = (driver.current_url or "").lower()
+        body_txt = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").lower()
+    except BrowserClosedError:
         raise
-    except Exception as e:
-        if is_browser_closed_exception(e):
-            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
-        logger.debug(f"Không kiểm tra được FunCaptcha: {e}")
-        return False
-
-    try:
-        attempts = max(1, int(getattr(config, "OMO_FB_MAX_ATTEMPTS", 2) or 2))
-    except (TypeError, ValueError):
-        attempts = 2
-
-    logger.warning(f"🤖 Phát hiện FunCaptcha (Arkose) của Facebook ({reason}) -> thử giải tự động...")
-
-    for attempt in range(1, attempts + 1):
-        check_browser_alive(driver)
-        logger.warning(f"🤖 [FB {attempt}/{attempts}] Gửi challenge lên OMOCaptcha...")
-        try:
-            solved, detail = solve_facebook_funcaptcha(driver, tag=f"fb_{attempt}")
-        except (BrowserClosedError, LoginFailedError):
-            raise
-        except Exception as e:
-            if is_browser_closed_exception(e):
-                raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
-            logger.error(f"❌ Lỗi khi giải FunCaptcha: {e}")
-            return False
-
-        if not solved:
-            logger.warning(f"⚠️ Không giải được FunCaptcha tự động: {detail}")
-            if "OMOCaptcha lỗi" in detail or "chưa cấu hình" in detail:
-                return False
-            time.sleep(1.5)
-            continue
-
-        logger.info(f"✅ FunCaptcha: {detail} -> chờ Facebook xác nhận...")
-
-        # Chờ challenge đóng hẳn
-        deadline = time.time() + 12.0
-        while time.time() < deadline:
-            time.sleep(1.5)
-            check_browser_alive(driver)
-            try:
-                if not is_funcaptcha_present(driver):
-                    logger.info("✅ Đã xử lý xong FunCaptcha Facebook bằng OMOCaptcha!")
-                    time.sleep(1.5)
-                    return True
-            except (BrowserClosedError, LoginFailedError):
-                raise
-            except Exception:
-                pass
-
-        logger.warning("⚠️ Challenge vẫn còn sau khi Submit, thử lượt khác...")
-        time.sleep(1.0)
-
-    return False
+    except Exception as exc:
+        if is_browser_closed_exception(exc):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {exc}") from exc
+        cur_url = ""
+        body_txt = ""
+    if _is_fb_disabled_checkpoint(cur_url, body_txt):
+        logger.warning(f"🔒 Tài khoản Facebook bị khóa / vô hiệu hóa ({driver.current_url}) -> FB bị khóa!")
+        raise FacebookLockedError("FB bị khóa")
 
 
-def _wait_for_fb_captcha(driver: WebDriver, timeout: int = None) -> None:
+def _wait_for_fb_captcha(driver: WebDriver, timeout: int = None, skip_captcha: bool = False) -> None:
     """
     Kiểm tra và chờ người dùng giải captcha Facebook (mặc định 5 phút = 300s, quét 5s/lần).
-    Nếu trang đang ở màn hình nhập mã 2FA (two_step_verification/two_factor) thì KHÔNG coi là captcha
-    mà thoát ngay để hàm _handle_2fa tự động điền mã 6 số.
+    Nếu `skip_captcha=True`, phát hiện captcha/confirm sẽ raise `FacebookCaptchaError` ngay lập tức
+    (không chờ giải tay) để caller đánh dấu 'Captcha FB' vào cột D và chuyển sang dòng tiếp theo.
+    Lưu ý: URL `/two_step_verification/authentication/?...&flow=pre_authentication` có thể là
+    màn hình 2FA (nhập mã 6 số / chọn Authentication app bằng EN/VI/ID/MS) HOẶC Captcha thực sự,
+    nên luôn chờ trang render tối đa ~4s để phân biệt đúng 2FA với Captcha trước khi kết luận.
     """
     if timeout is None:
-        timeout = getattr(config, "CAPTCHA_TIMEOUT", 300)
+        timeout = getattr(config, "FB_CAPTCHA_WAIT_SECONDS", getattr(config, "CAPTCHA_TIMEOUT", 300))
     check_interval = getattr(config, "CAPTCHA_CHECK_INTERVAL", 5)
 
-    captcha_keywords = [
-        "security check", "confirm your identity",
-        "enter the characters", "select all images",
-        "verify that you are human", "nhập các ký tự",
-    ]
+    captcha_keywords = list(_FB_EXPLICIT_CAPTCHA_PHRASES) + list(_FB_CONFIRM_FALLBACK_PHRASES)
 
     try:
         # Nếu đang ở cảnh báo hành vi tự động (checkpoint/601051028565049) thì tự bấm 'Bỏ qua' trước
         if _dismiss_automated_behavior_warning(driver):
             time.sleep(1.5)
 
-        # Nếu đang ở trang 2FA (nhập 6 số Authenticator) hoặc Remember Browser thì thoát ngay để _handle_2fa xử lý
-        if _is_2fa_page(driver):
-            return
-
-        current_url = driver.current_url.lower()
-        try:
-            body_text = driver.find_element(By.TAG_NAME, "body").text.lower()
-        except Exception:
-            body_text = ""
-
+        # Chờ nhanh tối đa 8s nếu vừa chuyển sang two_step_verification/authentication hoặc trang đang trắng
+        # (Facebook thường chạy silent check trong referer_frame vài giây rồi tự chuyển sang two_factor 2FA)
+        # để không nhận nhầm màn hình 2FA (hoặc bước chuyển tiếp sang 2FA) thành Captcha FB.
         has_captcha = False
         reason = ""
+        current_url = ""
+        body_text = ""
 
-        # Kiểm tra URL (lưu ý: 'two_step_verification/authentication' hoặc 'flow=pre_authentication' mới là captcha)
-        for kw in ["captcha", "/checkpoint", "security", "pre_authentication", "two_step_verification/authentication"]:
-            if kw in current_url:
+        settle_deadline = time.time() + 8.0
+        while True:
+            check_browser_alive(driver)
+            if _dismiss_automated_behavior_warning(driver):
+                time.sleep(1.0)
+
+            current_url = (driver.current_url or "").lower()
+            try:
+                body_text = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").lower()
+            except Exception:
+                try:
+                    body_text = driver.find_element(By.TAG_NAME, "body").text.lower()
+                except Exception:
+                    body_text = ""
+
+            # Tài khoản bị đình chỉ/vô hiệu hóa (/checkpoint/disabled, 282) -> FB bị khóa
+            if _is_fb_disabled_checkpoint(current_url, body_text):
+                logger.warning(f"🔒 Tài khoản Facebook bị khóa / vô hiệu hóa ({driver.current_url}) -> FB bị khóa!")
+                raise FacebookLockedError("FB bị khóa")
+
+            # 1. Ưu tiên nhận diện trang 2FA (nhập 6 số Authenticator / Try another way / Remember Browser) trước!
+            #    (_is_2fa_page đã tự kiểm tra _detect_explicit_fb_captcha nên không nhầm ảnh/text captcha)
+            if _is_2fa_page(driver):
+                return
+
+            # 2. Kiểm tra dấu hiệu Captcha trực quan chắc chắn (ảnh tfbimage / iframe captcha thực / text xác minh người thật)
+            explicit_reason = _detect_explicit_fb_captcha(driver, body_text=body_text)
+            if explicit_reason:
                 has_captcha = True
-                reason = f"URL chứa '{kw}'"
+                reason = explicit_reason
                 break
 
-        # Kiểm tra nội dung text hiển thị trên trang
+            # 3. Đã đăng nhập xong (có c_user và rời các URL xác minh)
+            if _has_c_user_cookie(driver) and not any(
+                kw in current_url for kw in ("captcha", "/checkpoint", "security", "pre_authentication", "two_step_verification", "login")
+            ):
+                return
+
+            # 4. Nếu đang ở URL pre_authentication / two_step_verification/authentication hoặc trang chưa render chữ
+            #    (silent check MatchKey / reCAPTCHA Enterprise trong referer_frame đang chạy), chờ tối đa 8s
+            #    xem Facebook có tự chuyển sang màn hình nhập mã 2FA không trước khi kết luận Captcha!
+            is_ambiguous_auth_url = (
+                "pre_authentication" in current_url
+                or "two_step_verification/authentication" in current_url
+            )
+            if (is_ambiguous_auth_url or not body_text.strip()) and time.time() < settle_deadline:
+                time.sleep(0.5)
+                continue
+            break
+
+        # Kiểm tra lại 2FA lần cuối sau khi trang ổn định
+        if not has_captcha and _is_2fa_page(driver):
+            return
+
+        # Sau khi hết cửa sổ chờ mà vẫn mắc kẹt ở pre_authentication / referer_frame (MatchKey/reCAPTCHA), mới kết luận Captcha
+        if not has_captcha:
+            soft_reason = _detect_soft_fb_captcha_frame(driver, body_text=body_text)
+            if soft_reason:
+                has_captcha = True
+                reason = soft_reason
+
         if not has_captcha and body_text:
-            for kw in captcha_keywords:
+            for kw in _FB_CONFIRM_FALLBACK_PHRASES:
                 if kw in body_text:
                     has_captcha = True
                     reason = f"Text chứa '{kw}'"
                     break
 
-        # Kiểm tra iframe captcha
         if not has_captcha:
-            driver.implicitly_wait(0)
-            try:
-                iframes = driver.find_elements(By.TAG_NAME, "iframe")
-                for iframe in iframes:
-                    src = (iframe.get_attribute("src") or "").lower()
-                    if ("captcha" in src or "recaptcha" in src or "hcaptcha" in src or "referer_frame" in src) and iframe.is_displayed():
-                        has_captcha = True
-                        reason = f"Iframe captcha ({src[:40]})"
-                        break
-            finally:
-                driver.implicitly_wait(5)
+            for kw in ("captcha", "/checkpoint", "security", "pre_authentication", "two_step_verification/authentication"):
+                if kw in current_url:
+                    has_captcha = True
+                    reason = f"URL chứa '{kw}'"
+                    break
 
         if not has_captcha:
             return  # Không có captcha → tiếp tục bình thường
 
-        logger.warning(f"⚠️ Facebook yêu cầu xác minh/CAPTCHA ({reason})! URL: {driver.current_url}")
-
-        # 1) Thử giải tự động FunCaptcha (Arkose) bằng OMOCaptcha trước khi chờ tay
-        auto_solved = False
-        try:
-            auto_solved = _try_auto_solve_fb_captcha(driver, reason)
-        except (BrowserClosedError, LoginFailedError):
-            raise
-        except Exception as e:
-            if is_browser_closed_exception(e):
-                raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
-            logger.debug(f"Lỗi giải captcha Facebook tự động: {e}")
-
-        if auto_solved:
-            logger.info("✅ OMOCaptcha đã xử lý challenge -> chờ Facebook cập nhật trạng thái...")
-            time.sleep(1.5)
-        else:
-            # 2) Fallback: chờ người dùng giải tay như trước
+        body_snippet = " ".join((body_text or "").split())[:160]
+        if skip_captcha:
             logger.warning(
-                f"⚠️ Vui lòng xử lý trên trình duyệt (chờ tối đa {timeout}s, quét {check_interval}s/lần)..."
+                f"⏭️ Facebook yêu cầu Captcha/Confirm ({reason}) -> Bỏ qua theo tùy chọn 'Bỏ qua Captcha'! "
+                f"URL: {driver.current_url} | Text: {body_snippet!r}"
             )
-            try:
-                driver.execute_cdp_cmd("Page.bringToFront", {})
-            except Exception:
-                pass
-            try:
-                import winsound
-                winsound.Beep(1000, 350)
-                winsound.Beep(1300, 350)
-            except Exception:
-                pass
+            raise FacebookCaptchaError(f"Captcha FB ({reason})")
+
+        logger.warning(
+            f"⚠️ Facebook yêu cầu xác minh/CAPTCHA ({reason})! URL: {driver.current_url} | Text: {body_snippet!r}"
+        )
+
+        logger.warning(
+            f"⚠️ Vui lòng xử lý trên trình duyệt (chờ tối đa {timeout}s, quét {check_interval}s/lần)..."
+        )
+        try:
+            from utils.window_focus import focus_if_captcha
+            focus_if_captcha(driver, reason=reason)
+        except Exception:
+            pass
+        try:
+            import winsound
+            winsound.Beep(1000, 350)
+            winsound.Beep(1300, 350)
+        except Exception:
+            pass
 
         # Chờ captcha được giải (quét mỗi check_interval giây)
         start_time = time.time()
@@ -714,7 +1083,7 @@ def _wait_for_fb_captcha(driver: WebDriver, timeout: int = None) -> None:
 
         logger.warning(f"⏰ Hết thời gian chờ captcha ({timeout}s). Tiếp tục...")
 
-    except BrowserClosedError:
+    except (BrowserClosedError, FacebookCaptchaError, FacebookLockedError):
         raise
     except Exception as e:
         if is_browser_closed_exception(e):
@@ -805,12 +1174,34 @@ def _handle_checkpoint_956(
 
             rec_dom = (recovery_domain or TEMPMAIL_DOMAIN).strip().lstrip("@").lower()
             fwd_dom = (forwarding_domain or TEMPMAIL_DOMAIN).strip().lstrip("@").lower()
-            logger.info(f"Đảm bảo Hotmail ({hotmail_email}) đã đăng nhập & cài Forwarding về @{fwd_dom} trước khi nhận mã mở khóa FB...")
+            fwd_disp = fwd_dom if "@" in fwd_dom else f"@{fwd_dom}"
+            logger.info(f"Đảm bảo Hotmail ({hotmail_email}) đã đăng nhập & cài Forwarding về {fwd_disp} trước khi nhận mã mở khóa FB...")
             driver.implicitly_wait(5)
+            opened_temp_tab = False
+            hot_handle = None
             try:
-                if driver.window_handles and fb_handle != driver.window_handles[0]:
-                    driver.switch_to.window(driver.window_handles[0])
-                hot_ok = login_hotmail(driver, hotmail_email, hotmail_password, recovery_email, new_hotmail_pass)
+                for h in driver.window_handles:
+                    if h == fb_handle:
+                        continue
+                    try:
+                        driver.switch_to.window(h)
+                        hu = (driver.current_url or "").lower()
+                        if any(k in hu for k in ("live.com", "microsoft", "office.com")):
+                            hot_handle = h
+                            break
+                    except Exception:
+                        continue
+                if not hot_handle:
+                    try:
+                        driver.switch_to.new_window("tab")
+                        hot_handle = driver.current_window_handle
+                        opened_temp_tab = True
+                    except Exception:
+                        pass
+
+                hot_ok = login_hotmail(
+                    driver, hotmail_email, hotmail_password, recovery_email, new_hotmail_pass, target_domain=rec_dom
+                )
                 if hot_ok:
                     effective_rec = recovery_email
                     if allow_change_hotmail_recovery:
@@ -834,10 +1225,24 @@ def _handle_checkpoint_956(
                         hotmail_password,
                         target_domain=fwd_dom,
                     )
+            except BrowserClosedError:
+                raise
             except Exception as e:
+                if is_browser_closed_exception(e):
+                    raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
                 logger.warning(f"Cảnh báo khi chuẩn bị Hotmail cho 956 unlock: {e}")
             finally:
-                driver.switch_to.window(fb_handle)
+                if opened_temp_tab and hot_handle and hot_handle in driver.window_handles and len(driver.window_handles) > 1:
+                    try:
+                        driver.switch_to.window(hot_handle)
+                        driver.close()
+                    except Exception:
+                        pass
+                try:
+                    if fb_handle in driver.window_handles:
+                        driver.switch_to.window(fb_handle)
+                except Exception:
+                    pass
                 driver.implicitly_wait(0)
                 time.sleep(1.5)
 
@@ -853,19 +1258,21 @@ def _handle_checkpoint_956(
             )
             if not fwd_dom:
                 fwd_dom = (forwarding_domain or TEMPMAIL_DOMAIN).strip().lstrip("@").lower()
+            snap_addr = fwd_dom if ("@" in fwd_dom and TEMPMAIL_DOMAIN in fwd_dom) else f"{prefix}@{TEMPMAIL_DOMAIN}"
             try:
-                r0 = requests.get(TEMPMAIL_API_URL, params={"address": f"{prefix}@{TEMPMAIL_DOMAIN}"}, timeout=10)
+                r0 = requests.get(TEMPMAIL_API_URL, params={"address": snap_addr}, timeout=10)
                 if r0.status_code == 200 and isinstance(r0.json(), list) and r0.json():
                     min_id = int(r0.json()[0].get("id", 0))
             except Exception:
                 pass
             try:
-                fvia_seen_ids = _get_existing_fviainboxes_ids(prefix, domain=FVIA_DOMAIN)
+                fvia_check_dom = fwd_dom if (fwd_dom and ("fvia" in fwd_dom or "dropinboxes" in fwd_dom)) else FVIA_DOMAIN
+                fvia_seen_ids = _get_existing_fviainboxes_ids(prefix, domain=fvia_check_dom)
             except Exception:
                 pass
 
         # Bước 4: Chọn radio email và bấm 'Next' để gửi mã xác nhận
-        radios = [e for e in driver.find_elements(By.CSS_SELECTOR, "input[type='radio']") if e.is_displayed()]
+        radios = [e for e in driver.find_elements(By.CSS_SELECTOR, "input[type='radio']") if _is_displayed_safe(e)]
         if radios:
             driver.execute_script("arguments[0].click();", radios[0])
             time.sleep(1.0)
@@ -874,7 +1281,7 @@ def _handle_checkpoint_956(
                     By.XPATH,
                     "//*[@role='button' or self::button][normalize-space()='Next' or normalize-space()='Tiếp' or @aria-label='Next' or @aria-label='Tiếp']",
                 )
-                if e.is_displayed()
+                if _is_displayed_safe(e)
             ]
             if next_btns:
                 logger.info("Đã chọn email và bấm 'Next' gửi mã xác nhận mở khóa FB...")
@@ -885,7 +1292,7 @@ def _handle_checkpoint_956(
         # Bước 5: Chờ mã xác nhận Facebook từ email chuyển tiếp (@nguyenmaucole.io.vn hoặc @fviainboxes.com) và điền vào ô code
         code_inps = [
             e for e in driver.find_elements(By.CSS_SELECTOR, "input[type='text'], input[type='tel'], input[type='number']")
-            if e.is_displayed()
+            if _is_displayed_safe(e)
         ]
         if code_inps and prefix:
             from modules.hotmail_login import (
@@ -894,13 +1301,23 @@ def _handle_checkpoint_956(
                 FVIA_DOMAIN,
                 FVIA_MESSAGES_API,
                 FVIA_MESSAGE_API,
+                _is_boxnt_domain,
+                _is_getnada_domain,
+                _fetch_code_from_boxnt,
+                _fetch_code_from_getnada,
             )
-            full_target = f"{prefix}@{fwd_dom or TEMPMAIL_DOMAIN}"
-            full_tempmail = f"{prefix}@{TEMPMAIL_DOMAIN}"
+            full_target = fwd_dom if "@" in fwd_dom else f"{prefix}@{fwd_dom or TEMPMAIL_DOMAIN}"
+            full_tempmail = fwd_dom if ("@" in fwd_dom and TEMPMAIL_DOMAIN in fwd_dom) else f"{prefix}@{TEMPMAIL_DOMAIN}"
+            is_shared_admin_956 = (full_tempmail == f"admin@{TEMPMAIL_DOMAIN}")
+            fvia_check_dom = fwd_dom if (fwd_dom and ("@" not in fwd_dom) and ("fvia" in fwd_dom or "dropinboxes" in fwd_dom)) else FVIA_DOMAIN
             logger.info(f"Đang chờ mã mở khóa Facebook gửi về {full_target} (tối đa 90s)...")
             fb_code = None
+            if fwd_dom and "@" not in fwd_dom and _is_boxnt_domain(fwd_dom):
+                fb_code = _fetch_code_from_boxnt(driver, prefix, domain=fwd_dom, seen_ids=set(), timeout=90)
+            elif fwd_dom and "@" not in fwd_dom and _is_getnada_domain(fwd_dom):
+                fb_code = _fetch_code_from_getnada(driver, prefix, domain=fwd_dom, seen_ids=set(), timeout=90)
             t0 = time.time()
-            while time.time() - t0 < 90:
+            while not fb_code and time.time() - t0 < 90:
                 check_browser_alive(driver)
                 try:
                     resp = requests.get(TEMPMAIL_API_URL, params={"address": full_tempmail}, timeout=10)
@@ -912,9 +1329,14 @@ def _handle_checkpoint_956(
                             subj = str(m.get("subject", "") or "")
                             frm = str(m.get("from", "") or m.get("sender", "") or "")
                             body = str(m.get("body_html", "") or m.get("body_text", "") or m.get("body", "") or "")
+                            if is_shared_admin_956 and prefix:
+                                owner_blob = (frm + " " + subj + " " + body).lower()
+                                if prefix not in owner_blob and (not hotmail_email or hotmail_email.lower() not in owner_blob):
+                                    continue
                             if "facebook" in (frm + subj + body).lower() or "security" in (subj + body).lower():
-                                clean_b = re.sub(r"<[^>]+>", " ", body)
-                                m_code = re.search(r"\b(\d{6,8})\b", subj) or re.search(r"\b(\d{6,8})\b", clean_b)
+                                no_style = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", " ", body, flags=re.IGNORECASE | re.DOTALL)
+                                clean_b = html.unescape(re.sub(r"<[^>]+>", " ", no_style))
+                                m_code = re.search(r"(?<!#)\b(\d{6,8})\b", subj) or re.search(r"(?<!#)\b(\d{6,8})\b", clean_b)
                                 if m_code:
                                     fb_code = m_code.group(1)
                                     break
@@ -926,7 +1348,7 @@ def _handle_checkpoint_956(
                 try:
                     f_resp = requests.get(
                         FVIA_MESSAGES_API,
-                        params={"username": prefix, "domain": FVIA_DOMAIN},
+                        params={"username": prefix, "domain": fvia_check_dom},
                         headers={"User-Agent": "Mozilla/5.0"},
                         timeout=10,
                     )
@@ -939,14 +1361,17 @@ def _handle_checkpoint_956(
                             frm = str(msg.get("from", "") or msg.get("sender", "") or "")
                             b_resp = requests.get(
                                 FVIA_MESSAGE_API,
-                                params={"username": prefix, "domain": FVIA_DOMAIN, "id": mid_str},
+                                params={"username": prefix, "domain": fvia_check_dom, "id": mid_str},
                                 headers={"User-Agent": "Mozilla/5.0"},
                                 timeout=10,
                             )
-                            body = b_resp.text if b_resp.status_code == 200 else ""
+                            if b_resp.status_code != 200:
+                                continue
+                            body = b_resp.text
                             if "facebook" in (frm + subj + body).lower() or "security" in (subj + body).lower():
-                                clean_b = re.sub(r"<[^>]+>", " ", body)
-                                m_code = re.search(r"\b(\d{6,8})\b", subj) or re.search(r"\b(\d{6,8})\b", clean_b)
+                                no_style = re.sub(r"<(style|script)\b[^>]*>.*?</\1>", " ", body, flags=re.IGNORECASE | re.DOTALL)
+                                clean_b = html.unescape(re.sub(r"<[^>]+>", " ", no_style))
+                                m_code = re.search(r"(?<!#)\b(\d{6,8})\b", subj) or re.search(r"(?<!#)\b(\d{6,8})\b", clean_b)
                                 if m_code:
                                     fb_code = m_code.group(1)
                                     break
@@ -987,7 +1412,7 @@ def _handle_checkpoint_956(
             ]
             body_low = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").lower()
             if pwd_inps and ("create a new password" in body_low or "new password" in body_low or "mật khẩu mới" in body_low):
-                logger.info(f"Điền mật khẩu mới Facebook trên màn hình mở khóa 956: {new_fb_pass}")
+                logger.info("Điền mật khẩu mới Facebook trên màn hình mở khóa 956...")
                 safe_send_keys(pwd_inps[0], new_fb_pass, delay=1.0)
                 save_btns = [
                     e for e in driver.find_elements(
@@ -1117,25 +1542,24 @@ def _import_facebook_cookie(
     except Exception:
         pass
 
-    # 2. Set từng cookie cho .facebook.com trên toàn bộ danh sách fb_urls (giống hàm g() trong popup.js)
+    # 2. Set từng cookie cho .facebook.com một lần qua CDP (domain=.facebook.com phủ mọi subdomain)
     for name, value in cookie_pairs:
         cdp_ok = False
-        for url in fb_urls:
-            try:
-                driver.execute_cdp_cmd(
-                    "Network.setCookie",
-                    {
-                        "url": url,
-                        "name": name,
-                        "value": value,
-                        "domain": ".facebook.com",
-                        "path": "/",
-                        "secure": True,
-                    },
-                )
-                cdp_ok = True
-            except Exception:
-                pass
+        try:
+            driver.execute_cdp_cmd(
+                "Network.setCookie",
+                {
+                    "url": "https://www.facebook.com",
+                    "name": name,
+                    "value": value,
+                    "domain": ".facebook.com",
+                    "path": "/",
+                    "secure": True,
+                },
+            )
+            cdp_ok = True
+        except Exception:
+            pass
 
         if not cdp_ok:
             try:
@@ -1158,8 +1582,9 @@ def _import_facebook_cookie(
 
     # 4. Xử lý cảnh báo hành vi tự động ('Bỏ qua' / 'Dismiss'), mở khóa 956 ('Get started'), hoặc popup sau đăng nhập nếu có
     _dismiss_automated_behavior_warning(driver)
+    _check_fb_disabled_or_raise(driver)
     if "828281030927956" in (driver.current_url or "").lower():
-        _handle_checkpoint_956(
+        if not _handle_checkpoint_956(
             driver,
             hotmail_email,
             hotmail_password,
@@ -1169,7 +1594,8 @@ def _import_facebook_cookie(
             forwarding_domain,
             allow_change_hotmail_pass=allow_change_hotmail_pass,
             allow_change_hotmail_recovery=allow_change_hotmail_recovery,
-        )
+        ):
+            return "CHECKPOINT"
     _handle_post_2fa_prompts(driver)
 
     cur_url = (driver.current_url or "").lower()
@@ -1193,6 +1619,7 @@ def login_facebook(
     recovery_domain: str = "", forwarding_domain: str = "",
     allow_change_hotmail_pass: bool = False,
     allow_change_hotmail_recovery: bool = False,
+    skip_captcha: bool = False,
 ) -> bool:
     """
     Đăng nhập Facebook:
@@ -1210,6 +1637,7 @@ def login_facebook(
         driver.get(config.FACEBOOK_URL)
         wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
         time.sleep(2.5)
+        _check_fb_disabled_or_raise(driver)
 
         if "828281030927956" in (driver.current_url or "").lower():
             _handle_checkpoint_956(
@@ -1239,6 +1667,8 @@ def login_facebook(
             if cookie_status == "SUCCESS":
                 return True
             if cookie_status == "CHECKPOINT":
+                if skip_captcha and "828281030927956" not in (driver.current_url or "").lower():
+                    _wait_for_fb_captcha(driver, skip_captcha=True)
                 return False
             logger.info("Chuyển sang đăng nhập dự phòng bằng UID + Password...")
 
@@ -1254,7 +1684,7 @@ def login_facebook(
 
         # Nếu vừa vào /login/ đã bị Facebook đẩy sang pre_authentication captcha trước khi hiện ô email
         if any(kw in driver.current_url.lower() for kw in ["two_step_verification", "pre_authentication", "captcha", "security"]):
-            _wait_for_fb_captcha(driver)
+            _wait_for_fb_captcha(driver, skip_captcha=skip_captcha)
             time.sleep(2)
             if _check_already_logged_in(driver):
                 logger.info("✅ Đăng nhập Facebook thành công sau khi giải Captcha!")
@@ -1272,29 +1702,44 @@ def login_facebook(
         if not _click_login_button(driver):
             raise LoginFailedError("Không thể đăng nhập")
 
-        time.sleep(5)
+        time.sleep(2.5)
+        if not click_chrome_save_password(driver, timeout=2.5):
+            pass
 
-        # Chờ captcha (nếu FB yêu cầu) — người dùng giải bằng tay
-        _wait_for_fb_captcha(driver)
+        if "828281030927956" in (driver.current_url or "").lower():
+            _handle_checkpoint_956(
+                driver,
+                hotmail_email,
+                hotmail_password,
+                recovery_email,
+                new_hotmail_pass,
+                recovery_domain,
+                forwarding_domain,
+                allow_change_hotmail_pass=allow_change_hotmail_pass,
+                allow_change_hotmail_recovery=allow_change_hotmail_recovery,
+            )
 
-        # Nếu sau khi giải Captcha pre_authentication, Facebook chuyển ngược về trang /login/ (yêu cầu nhập lại pass)
+        if "828281030927956" not in (driver.current_url or "").lower():
+            _wait_for_fb_captcha(driver, skip_captcha=skip_captcha)
+
         url_path = (driver.current_url or "").lower().split("?")[0]
         if not _has_c_user_cookie(driver) and not _is_2fa_page(driver) and "/login" in url_path:
-            logger.info("Facebook chuyển về trang Login sau khi giải Captcha pre_authentication -> Nhập lại thông tin đăng nhập...")
+            logger.info("Facebook chuyển về trang Login -> Nhập lại thông tin đăng nhập...")
             time.sleep(2)
             if _enter_credentials(driver, fb_uid, fb_password):
                 _click_login_button(driver)
-                time.sleep(5)
-                _wait_for_fb_captcha(driver)
+                time.sleep(2.5)
+                click_chrome_save_password(driver, timeout=2.5)
+                if "828281030927956" not in (driver.current_url or "").lower():
+                    _wait_for_fb_captcha(driver, skip_captcha=skip_captcha)
 
-        # Xử lý 2FA (nếu có)
-        if fb_2fa_secret:
+        # Xử lý 2FA (nếu đang ở trang 2FA hoặc có cấu hình secret)
+        if fb_2fa_secret or _is_2fa_page(driver):
             if not _handle_2fa(driver, fb_2fa_secret):
                 raise LoginFailedError("Xử lý 2FA thất bại")
 
-        # Chờ captcha lần nữa (nếu chưa có c_user cookie)
-        if not _has_c_user_cookie(driver):
-            _wait_for_fb_captcha(driver)
+        if not _has_c_user_cookie(driver) and "828281030927956" not in (driver.current_url or "").lower():
+            _wait_for_fb_captcha(driver, skip_captcha=skip_captcha)
 
         # Xác nhận có cookie c_user (chờ tối đa 10s nếu trang đang redirect hoàn tất login)
         for _ in range(5):
@@ -1317,6 +1762,7 @@ def login_facebook(
                 allow_change_hotmail_recovery=allow_change_hotmail_recovery,
             )
 
+        _check_fb_disabled_or_raise(driver)
         current_url = driver.current_url.lower()
 
         if "/checkpoint" in current_url:
@@ -1324,6 +1770,7 @@ def login_facebook(
             return False
 
         if _has_c_user_cookie(driver):
+            click_chrome_save_password(driver, timeout=1.0)
             logger.info("✅ Đăng nhập Facebook thành công (đã nhận c_user cookie)!")
             return True
         else:

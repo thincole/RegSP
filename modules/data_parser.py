@@ -61,7 +61,6 @@ def parse_column_b(raw_string: str) -> Dict[str, Optional[str]]:
 
     # Nếu chưa có fb_uid chuẩn, tự trích từ c_user=... trong cookie
     if (not fb_uid or not fb_uid.isdigit()) and fb_cookie:
-        import re
         m_uid = re.search(r"c_user=(\d+)", fb_cookie)
         if m_uid:
             fb_uid = m_uid.group(1)
@@ -98,7 +97,6 @@ def parse_column_b(raw_string: str) -> Dict[str, Optional[str]]:
     # Làm sạch hotmail_password nếu trong Sheet bị dính liền với RefreshToken=M.C... hoặc $ClientId=...
     extracted_ms_token = ""
     if hotmail_password:
-        import re
         m_rt = re.search(r"RefreshToken=(M\.[A-Za-z0-9._!*-]+)", hotmail_password, flags=re.IGNORECASE)
         if m_rt:
             extracted_ms_token = m_rt.group(1)
@@ -110,7 +108,6 @@ def parse_column_b(raw_string: str) -> Dict[str, Optional[str]]:
         )[0].strip()
 
     # --- Tự tìm Email khôi phục (chứa @boxnt.com, @fviainboxes.com, @fviadropinbox.com, @fviamail.work, @nguyenmaucole.io.vn, ...) ---
-    import re
     recovery_email = ""
     for part in parts:
         p = part.strip()
@@ -147,12 +144,13 @@ def parse_column_b(raw_string: str) -> Dict[str, Optional[str]]:
         if len(p) == 36 and p.count("-") == 4:  # UUID format
             uuid_val = p
 
+    masked_hot = f"***{hotmail_password[-3:]}" if len(hotmail_password) > 3 else ("***" if hotmail_password else "(trống)")
     logger.debug(
         f"Parsed: FB UID={fb_uid}, "
         f"FB Pass=***{fb_password[-3:] if len(fb_password) > 3 else '***'}, "
         f"Cookie={'CÓ' if fb_cookie else 'KHÔNG'}, "
         f"Email={hotmail_email}, "
-        f"HotmailPass={hotmail_password}, "
+        f"HotmailPass={masked_hot}, "
         f"Recovery={recovery_email or '(chưa gắn sẵn)'}"
     )
 
@@ -287,12 +285,16 @@ def parse_gmail_column_b(raw_string: str) -> Dict[str, Optional[str]]:
 
 def validate_gmail_parsed_data(data: Dict, steps: list) -> bool:
     """
-    Kiểm tra dữ liệu đã parse có đủ cho các bước đã chọn ở Tab 'Reg Gmail' (1-4):
+    Kiểm tra dữ liệu đã parse có đủ cho các bước đã chọn ở Tab 'Reg Gmail' (1-5):
       1. Login Gmail - Thêm Forwarding mail
       2. Login Shopee bằng Gmail (PH / MY / ID)
       3. Reg AFF Shopee theo thị trường chọn ở bước 2
       4. Đổi Pass Shopee
+      5. Check captcha trắng
     """
+    if not any(s in steps for s in (1, 2, 3, 4)):
+        return True
+
     gmail_email = (data.get("gmail_email") or "").strip()
     if not gmail_email or "@" not in gmail_email:
         logger.error("Thiếu địa chỉ Gmail hợp lệ ở Cột B")

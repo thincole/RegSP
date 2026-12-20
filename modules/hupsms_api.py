@@ -3,6 +3,7 @@ Client tích hợp HupSMS API (https://hupsms.com/api/v1) để thuê SIM Việt
 Dùng cho luồng xác minh SĐT khi đăng nhập Gmail/Google.
 """
 import re
+import threading
 import time
 from typing import Any, Callable, Dict, Iterable, List, Optional
 
@@ -15,6 +16,7 @@ logger = get_logger()
 DEFAULT_HUPSMS_BASE_URL = "https://hupsms.com/api/v1"
 _NON_GMAIL_GOOGLE_KEYWORDS = ("youtube", "voice", "ads", "cloud", "play", "drive")
 DEFAULT_EXCLUDED_SERVERS = ("Server 1",)
+_RENT_LOCK = threading.Lock()
 
 
 def _canonical_server_key(server_value: Any) -> str:
@@ -120,13 +122,34 @@ class HupSmsClient:
         self.base_url = (base_url or DEFAULT_HUPSMS_BASE_URL).rstrip("/")
         self.lang = (lang or "vi").strip()
         self.request_timeout = request_timeout
+        self._owns_session = session is None
         self._session = session or requests.Session()
+
+    def close(self) -> None:
+        if self._owns_session and self._session is not None:
+            try:
+                self._session.close()
+            except Exception:
+                pass
+
+    def __enter__(self) -> "HupSmsClient":
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> None:
+        self.close()
+
+    def _redact(self, text: Any) -> str:
+        msg = str(text or "")
+        if self.api_key and self.api_key in msg:
+            msg = msg.replace(self.api_key, "***")
+        return msg
 
     def _request(
         self,
         endpoint: str,
         params: Optional[Dict[str, Any]] = None,
         max_rate_limit_retries: int = 2,
+        retry_network_errors: bool = True,
         stop_check: Optional[Callable[[], None]] = None,
     ) -> Any:
         """Gọi GET tới endpoint HupSMS và trả về payload `data`."""
@@ -148,10 +171,10 @@ class HupSmsClient:
                 resp = self._session.get(url, params=query, timeout=self.request_timeout)
             except requests.RequestException as e:
                 last_err = e
-                if attempt < max_rate_limit_retries:
+                if retry_network_errors and attempt < max_rate_limit_retries:
                     time.sleep(1.5 * (attempt + 1))
                     continue
-                raise HupSmsError("NETWORK_ERROR", f"Lỗi kết nối HupSMS: {e}") from e
+                raise HupSmsError("NETWORK_ERROR", f"Lỗi kết nối HupSMS: {self._redact(e)}") from None
 
             try:
                 payload = resp.json()
@@ -165,9 +188,16 @@ class HupSmsClient:
                     http_status=resp.status_code,
                 ) from e
 
+            if not isinstance(payload, dict):
+                raise HupSmsError(
+                    "INVALID_RESPONSE",
+                    f"HupSMS trả về định dạng JSON không hợp lệ (HTTP {resp.status_code})",
+                    http_status=resp.status_code,
+                )
+
             status_val = str(payload.get("status", "")).lower()
             code_val = str(payload.get("code", "")).strip()
-            msg_val = str(payload.get("message", "")).strip()
+            msg_val = self._redact(payload.get("message", "")).strip()
 
             if status_val == "success" and resp.status_code < 400:
                 return payload.get("data")
@@ -184,7 +214,7 @@ class HupSmsClient:
                 http_status=resp.status_code,
             )
 
-        raise HupSmsError("NETWORK_ERROR", str(last_err or "Không thể gọi HupSMS API"))
+        raise HupSmsError("NETWORK_ERROR", self._redact(last_err or "Không thể gọi HupSMS API"))
 
     def get_balance(self, stop_check: Optional[Callable[[], None]] = None) -> int:
         """Kiểm tra số dư tài khoản HupSMS (VND)."""
@@ -215,12 +245,13 @@ class HupSmsClient:
         Tìm các dịch vụ Google/Gmail và sắp xếp ưu tiên dịch vụ chuẩn, giá thấp và timeout phù hợp.
         Mặc định loại trừ Server 1.
         """
+        effective_excludes = DEFAULT_EXCLUDED_SERVERS if exclude_servers is None else tuple(exclude_servers)
         services = self.get_services(server=server, stop_check=stop_check)
         candidates: List[Dict[str, Any]] = []
         for svc in services:
             if not isinstance(svc, dict):
                 continue
-            if exclude_servers and is_excluded_server(svc.get("server"), exclude_servers):
+            if effective_excludes and is_excluded_server(svc.get("server"), effective_excludes):
                 continue
             name_low = str(svc.get("name", "")).strip().lower()
             if not ("google" in name_low or "gmail" in name_low):
@@ -260,10 +291,16 @@ class HupSmsClient:
         if prefix and prefix.strip():
             params["prefix"] = prefix.strip()
 
-        data = self._request("rent", params=params, stop_check=stop_check) or {}
+        data = self._request("rent", params=params, retry_network_errors=False, stop_check=stop_check) or {}
+        if not isinstance(data, dict):
+            raise HupSmsError("INVALID_RESPONSE", "HupSMS rent không trả về object hợp lệ")
         phone_raw = str(data.get("phone", "")).strip()
+        order_id = str(data.get("orderId", "")).strip()
+        if not order_id or not phone_raw:
+            raise HupSmsError("INVALID_RESPONSE", f"HupSMS rent thiếu orderId hoặc phone ({data})")
         return {
             **data,
+            "orderId": order_id,
             "serviceId": int(service_id),
             "phoneLocal": normalize_vn_phone(phone_raw, e164=False),
             "phoneE164": normalize_vn_phone(phone_raw, e164=True),
@@ -284,76 +321,82 @@ class HupSmsClient:
         - Nếu `service_id <= 0`: tự động lấy danh sách Google/Gmail vừa túi tiền và fallback qua từng server (mặc định không thuê Server 1).
         - Tự bỏ qua `network` nếu server trả `INVALID_PARAMETERS` do không hỗ trợ chọn nhà mạng.
         """
-        balance = self.get_balance(stop_check=stop_check)
-        if balance <= 0:
-            raise HupSmsError("INSUFFICIENT_BALANCE", f"Số dư HupSMS hiện bằng {balance}đ")
+        effective_excludes = DEFAULT_EXCLUDED_SERVERS if exclude_servers is None else tuple(exclude_servers)
+        fatal_codes = ("RENTAL_LIMIT_EXCEEDED", "MISSING_API_KEY", "INVALID_API_KEY", "UNAUTHORIZED", "INSUFFICIENT_BALANCE")
 
-        excluded = set(int(x) for x in (exclude_service_ids or []) if x)
-        raw_google = self.find_google_services(max_price=None, exclude_servers=(), stop_check=stop_check)
-        svc_map = {int(s["id"]): s for s in raw_google if "id" in s}
-        all_google = [
-            s for s in raw_google
-            if not (exclude_servers and is_excluded_server(s.get("server"), exclude_servers))
-        ]
+        with _RENT_LOCK:
+            balance = self.get_balance(stop_check=stop_check)
+            if balance <= 0:
+                raise HupSmsError("INSUFFICIENT_BALANCE", f"Số dư HupSMS hiện bằng {balance}đ")
 
-        candidate_ids: List[int] = []
-        if service_id and int(service_id) > 0:
-            sid_int = int(service_id)
-            svc_info = svc_map.get(sid_int, {})
-            if exclude_servers and is_excluded_server(svc_info.get("server"), exclude_servers):
-                raise HupSmsError(
-                    "SERVER_EXCLUDED",
-                    f"Không thuê dịch vụ ID={sid_int} ({svc_info.get('server')}) vì thuộc danh sách server bị loại trừ",
-                )
-            candidate_ids = [sid_int]
-        else:
-            affordable = [
-                int(s["id"])
-                for s in all_google
-                if int(s.get("price", 0)) <= balance and int(s["id"]) not in excluded
+            excluded = set(int(x) for x in (exclude_service_ids or []) if x)
+            all_services = self.get_services(stop_check=stop_check)
+            full_svc_map = {int(s["id"]): s for s in all_services if isinstance(s, dict) and "id" in s}
+
+            raw_google = self.find_google_services(max_price=None, exclude_servers=(), stop_check=stop_check)
+            svc_map = {int(s["id"]): s for s in raw_google if "id" in s}
+            all_google = [
+                s for s in raw_google
+                if not (effective_excludes and is_excluded_server(s.get("server"), effective_excludes))
             ]
-            if not affordable:
-                if all_google:
-                    min_price = min(int(s.get("price", 0)) for s in all_google)
-                    raise HupSmsError(
-                        "INSUFFICIENT_BALANCE",
-                        f"Số dư HupSMS ({balance}đ) không đủ thuê Google/Gmail (rẻ nhất {min_price}đ)",
-                    )
-                raise HupSmsError("SERVICE_NOT_FOUND", "Không tìm thấy dịch vụ Google/Gmail phù hợp trên HupSMS (đã loại Server 1)")
-            candidate_ids = affordable
 
-        last_err: Optional[HupSmsError] = None
-        for sid in candidate_ids:
-            svc_info = svc_map.get(sid, {})
-            svc_label = f"ID={sid} ({svc_info.get('name', 'Google/Gmail')} - {svc_info.get('server', '?')}, {svc_info.get('price', '?')}đ)"
-            try:
-                order = self.rent_number(sid, network=network, prefix=prefix, stop_check=stop_check)
-            except HupSmsError as e:
-                if e.code == "INVALID_PARAMETERS" and (network or "").strip():
-                    logger.info(f"ℹ️ {svc_label} không hỗ trợ filter network='{network}', thử thuê không filter network...")
-                    try:
-                        order = self.rent_number(sid, network="", prefix=prefix, stop_check=stop_check)
-                    except HupSmsError as e2:
-                        last_err = e2
-                        logger.warning(f"⚠️ HupSMS không thuê được {svc_label}: {e2}")
-                        if e2.code in ("RENTAL_LIMIT_EXCEEDED", "MISSING_API_KEY"):
+            candidate_ids: List[int] = []
+            if service_id and int(service_id) > 0:
+                sid_int = int(service_id)
+                svc_info = full_svc_map.get(sid_int) or svc_map.get(sid_int, {})
+                if effective_excludes and is_excluded_server(svc_info.get("server"), effective_excludes):
+                    raise HupSmsError(
+                        "SERVER_EXCLUDED",
+                        f"Không thuê dịch vụ ID={sid_int} ({svc_info.get('server')}) vì thuộc danh sách server bị loại trừ",
+                    )
+                candidate_ids = [sid_int]
+            else:
+                unexcluded = [s for s in all_google if int(s["id"]) not in excluded]
+                affordable = [int(s["id"]) for s in unexcluded if int(s.get("price", 0)) <= balance]
+                if not affordable:
+                    if unexcluded:
+                        min_price = min(int(s.get("price", 0)) for s in unexcluded)
+                        raise HupSmsError(
+                            "INSUFFICIENT_BALANCE",
+                            f"Số dư HupSMS ({balance}đ) không đủ thuê Google/Gmail (rẻ nhất {min_price}đ)",
+                        )
+                    if all_google and excluded:
+                        raise HupSmsError("NO_NUMBER_AVAILABLE", "Đã thử hết các server Google/Gmail khả dụng trên HupSMS")
+                    raise HupSmsError("SERVICE_NOT_FOUND", "Không tìm thấy dịch vụ Google/Gmail phù hợp trên HupSMS (đã loại Server 1)")
+                candidate_ids = affordable
+
+            last_err: Optional[HupSmsError] = None
+            for sid in candidate_ids:
+                svc_info = full_svc_map.get(sid) or svc_map.get(sid, {})
+                svc_label = f"ID={sid} ({svc_info.get('name', 'Google/Gmail')} - {svc_info.get('server', '?')}, {svc_info.get('price', '?')}đ)"
+                try:
+                    order = self.rent_number(sid, network=network, prefix=prefix, stop_check=stop_check)
+                except HupSmsError as e:
+                    if e.code == "INVALID_PARAMETERS" and (network or "").strip():
+                        logger.info(f"ℹ️ {svc_label} không hỗ trợ filter network='{network}', thử thuê không filter network...")
+                        try:
+                            order = self.rent_number(sid, network="", prefix=prefix, stop_check=stop_check)
+                        except HupSmsError as e2:
+                            last_err = e2
+                            logger.warning(f"⚠️ HupSMS không thuê được {svc_label}: {e2}")
+                            if e2.code in fatal_codes:
+                                raise
+                            continue
+                    else:
+                        last_err = e
+                        logger.warning(f"⚠️ HupSMS không thuê được {svc_label}: {e}")
+                        if e.code in fatal_codes:
                             raise
                         continue
-                else:
-                    last_err = e
-                    logger.warning(f"⚠️ HupSMS không thuê được {svc_label}: {e}")
-                    if e.code in ("RENTAL_LIMIT_EXCEEDED", "MISSING_API_KEY"):
-                        raise
-                    continue
 
-            order["serviceName"] = svc_info.get("name", "Google/Gmail")
-            order["server"] = svc_info.get("server", "")
-            order["timeoutMinutes"] = svc_info.get("timeoutMinutes")
-            return order
+                order["serviceName"] = svc_info.get("name", "Google/Gmail")
+                order["server"] = svc_info.get("server", "")
+                order["timeoutMinutes"] = svc_info.get("timeoutMinutes")
+                return order
 
-        if last_err:
-            raise last_err
-        raise HupSmsError("NO_NUMBER_AVAILABLE", "Không thuê được số Google/Gmail từ HupSMS")
+            if last_err:
+                raise last_err
+            raise HupSmsError("NO_NUMBER_AVAILABLE", "Không thuê được số Google/Gmail từ HupSMS")
 
     def check_order(
         self,
@@ -364,7 +407,8 @@ class HupSmsClient:
         oid = (order_id or "").strip()
         if not oid:
             raise HupSmsError("INVALID_PARAMETERS", "Thiếu orderId để kiểm tra")
-        return self._request(f"check/{oid}", stop_check=stop_check) or {}
+        data = self._request(f"check/{oid}", stop_check=stop_check) or {}
+        return data if isinstance(data, dict) else {}
 
     def cancel_order(
         self,
@@ -378,12 +422,19 @@ class HupSmsClient:
             return {"cancelled": False, "error_code": "INVALID_PARAMETERS", "message": "Thiếu orderId"}
         try:
             data = self._request(f"cancel/{oid}", stop_check=stop_check) or {}
-            return {"cancelled": True, **data}
+            res = data if isinstance(data, dict) else {}
+            return {"cancelled": True, **res}
         except HupSmsError as e:
             if not ignore_errors:
                 raise
             logger.info(f"ℹ️ HupSMS cancel đơn {oid} bỏ qua ({e.code}: {e.message})")
             return {"cancelled": False, "error_code": e.code, "message": e.message}
+        except Exception as e:
+            if not ignore_errors:
+                raise
+            msg = self._redact(e)
+            logger.info(f"ℹ️ HupSMS cancel đơn {oid} bỏ qua lỗi ngoại lệ ({msg})")
+            return {"cancelled": False, "error_code": "CANCEL_EXCEPTION", "message": msg}
 
     def rerent_number(
         self,
@@ -392,7 +443,9 @@ class HupSmsClient:
     ) -> Dict[str, Any]:
         """Thuê lại số điện thoại đã dùng trước đó."""
         clean_phone = normalize_vn_phone(phone, e164=False)
-        data = self._request("rerent", params={"phone": clean_phone}, stop_check=stop_check) or {}
+        data = self._request("rerent", params={"phone": clean_phone}, retry_network_errors=False, stop_check=stop_check) or {}
+        if not isinstance(data, dict):
+            raise HupSmsError("INVALID_RESPONSE", "HupSMS rerent không trả về object hợp lệ")
         phone_raw = str(data.get("phone", clean_phone)).strip()
         return {
             **data,
@@ -414,38 +467,65 @@ class HupSmsClient:
         """
         deadline = time.time() + max(15, int(timeout))
         interval = max(2.0, float(poll_interval))
+        received_otp = False
+        terminal_order = False
 
-        while time.time() < deadline:
-            if stop_check:
-                stop_check()
+        try:
+            while time.time() < deadline:
+                if stop_check:
+                    stop_check()
 
-            data = self.check_order(order_id, stop_check=stop_check)
-            status = str(data.get("status", "")).strip().lower()
-            otp_raw = data.get("otp")
-            sms_content = data.get("smsContent")
-            otp_code = extract_otp_code(otp_raw, sms_content)
+                try:
+                    data = self.check_order(order_id, stop_check=stop_check)
+                except HupSmsError as e:
+                    if e.code in ("MISSING_API_KEY", "INVALID_API_KEY", "UNAUTHORIZED", "ORDER_NOT_FOUND"):
+                        terminal_order = True
+                        raise
+                    logger.warning(f"⚠️ Lỗi tạm thời khi check đơn HupSMS {order_id}: {e} -> thử lại...")
+                    remaining = deadline - time.time()
+                    if remaining <= 0:
+                        break
+                    time.sleep(min(interval, remaining))
+                    continue
 
-            if status in ("cancelled", "expired"):
-                raise HupSmsError(f"ORDER_{status.upper()}", f"Đơn HupSMS {order_id} đã {status}")
+                status = str(data.get("status", "")).strip().lower()
+                otp_raw = data.get("otp")
+                sms_content = data.get("smsContent")
+                otp_code = extract_otp_code(otp_raw, sms_content)
 
-            if otp_code:
-                return {
-                    **data,
-                    "code": otp_code,
-                }
+                if status in ("cancelled", "expired"):
+                    terminal_order = True
+                    raise HupSmsError(f"ORDER_{status.upper()}", f"Đơn HupSMS {order_id} đã {status}")
 
-            if status == "success":
-                if data.get("is_voice_otp") and data.get("audio_url") and not otp_code:
+                if otp_code:
+                    received_otp = True
+                    return {
+                        **data,
+                        "code": otp_code,
+                    }
+
+                if status == "success":
+                    terminal_order = True
+                    if data.get("is_voice_otp") and data.get("audio_url"):
+                        raise HupSmsError(
+                            "VOICE_OTP_UNSUPPORTED",
+                            f"Đơn {order_id} trả về Voice OTP ({data.get('audio_url')}) thay vì SMS text",
+                        )
                     raise HupSmsError(
-                        "VOICE_OTP_UNSUPPORTED",
-                        f"Đơn {order_id} trả về Voice OTP ({data.get('audio_url')}) thay vì SMS text",
+                        "EMPTY_OTP",
+                        f"Đơn {order_id} báo status=success nhưng không trích xuất được mã OTP ({sms_content or otp_raw})",
                     )
 
-            remaining = deadline - time.time()
-            if remaining <= 0:
-                break
-            time.sleep(min(interval, remaining))
+                remaining = deadline - time.time()
+                if remaining <= 0:
+                    break
+                time.sleep(min(interval, remaining))
 
-        if auto_cancel_on_timeout:
-            self.cancel_order(order_id, ignore_errors=True)
-        raise HupSmsError("OTP_TIMEOUT", f"Quá thời gian {timeout}s nhưng chưa nhận được SMS OTP (đơn {order_id})")
+            if auto_cancel_on_timeout:
+                terminal_order = True
+                self.cancel_order(order_id, ignore_errors=True)
+            raise HupSmsError("OTP_TIMEOUT", f"Quá thời gian {timeout}s nhưng chưa nhận được SMS OTP (đơn {order_id})")
+        except BaseException:
+            if auto_cancel_on_timeout and not received_otp and not terminal_order:
+                self.cancel_order(order_id, ignore_errors=True)
+            raise

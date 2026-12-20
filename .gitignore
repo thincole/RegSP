@@ -8,6 +8,7 @@ __pycache__/
 
 # Logs & Runtime state
 logs/
+drivers/
 *.log
 .installed
 .env
@@ -23,3 +24,18 @@ dist/
 *.zip
 *.7z
 *.tmp
+
+# Khoa bi mat / service account (moi ten)
+*service*account*.json
+*service*account*.JSON
+*service_account*.json
+*.pem
+*.key
+*credential*.json
+*secret*.json
+token*.json
+
+# Du lieu that trong script dev
+_dev_tools/*.json
+_dev_tools/*.log
+_dev_tools/*.png

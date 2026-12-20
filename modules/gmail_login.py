@@ -6,6 +6,7 @@ import json
 import re
 import time
 import unicodedata
+import urllib.parse
 import urllib.request
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
@@ -26,7 +27,7 @@ from utils.error_handler import (
 from utils.logger import get_logger
 from modules.hupsms_api import HupSmsClient, HupSmsError
 from modules.totp_generator import generate_2fa_code, get_remaining_seconds
-from utils.wait_helpers import safe_click, safe_send_keys, wait_for_element, wait_for_page_load
+from utils.wait_helpers import safe_click, safe_send_keys, wait_for_element, wait_for_page_load, zero_implicit_wait
 
 logger = get_logger()
 
@@ -56,35 +57,137 @@ def _safe_get(driver: WebDriver, url: str) -> None:
             pass
 
 
+_EMAIL_IN_TEXT = None
+
+
+def _sign_out_google_accounts(driver: WebDriver) -> bool:
+    """
+    Đăng xuất tài khoản Google đang có trong profile để đăng nhập lại bằng email của sheet.
+
+    Vì sao: profile GemLogin có thể còn phiên của tài khoản khác (dòng trước để lại) —
+    nếu không đăng xuất, Google sẽ đòi xác minh SĐT cho chính tài khoản sai đó, đốt SIM
+    HupSMS vô ích và cài forwarding sai dòng.
+
+    Chỉ xoá cookie thuộc domain Google, không chạm cookie Shopee/Facebook.
+    """
+    logger.warning("🚪 Đăng xuất tài khoản Google cũ trong profile để đăng nhập lại cho đúng")
+    ok = False
+    for url in ("https://accounts.google.com/Logout", "https://mail.google.com/mail/u/0/?logout"):
+        try:
+            driver.get(url)
+            time.sleep(2.0)
+            ok = True
+        except Exception as exc:
+            if is_browser_closed_exception(exc):
+                raise BrowserClosedError(f"Trình duyệt đã bị đóng: {exc}") from exc
+            logger.debug(f"Không đăng xuất được qua {url}: {exc}")
+        if not detect_gmail_account(driver):
+            break
+
+    # Xoá cookie Google còn sót (giữ nguyên cookie thị trường khác)
+    try:
+        for cookie in driver.get_cookies():
+            domain = (cookie.get("domain") or "").lower()
+            if "google" in domain or "gstatic" in domain:
+                try:
+                    driver.delete_cookie(cookie.get("name"))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+
+    remaining = detect_gmail_account(driver)
+    if remaining:
+        logger.warning(f"⚠️ Sau khi đăng xuất vẫn thấy tài khoản '{remaining}' trong profile")
+    else:
+        logger.info("✅ Đã đăng xuất tài khoản Google cũ trong profile")
+    return ok
+
+
+def detect_gmail_account(driver: WebDriver) -> str:
+    """
+    Dò xem profile đang đăng nhập Gmail bằng TÀI KHOẢN NÀO (best effort).
+
+    Vì sao cần: profile GemLogin có thể còn phiên của tài khoản khác (vd dòng 519 để lại
+    duy.luong842@...), và Google sẽ đòi xác minh SĐT cho chính tài khoản đó — không phải
+    tài khoản trong sheet. Không dò được thì trả "".
+    """
+    global _EMAIL_IN_TEXT
+    if _EMAIL_IN_TEXT is None:
+        import re as _re
+        _EMAIL_IN_TEXT = _re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}")
+
+    def _first_email(text: str) -> str:
+        for match in _EMAIL_IN_TEXT.finditer(text or ""):
+            value = match.group(0).strip().lower()
+            if value.endswith((".png", ".jpg", ".gif")):
+                continue
+            return value
+        return ""
+
+    try:
+        found = _first_email(driver.title or "")
+        if found:
+            return found
+    except Exception:
+        pass
+
+    # aria-label kiểu "Google Account: Tên (email@domain)"
+    try:
+        for el in driver.find_elements(By.CSS_SELECTOR, "a[aria-label*='@'], [data-email]"):
+            found = _first_email(
+                (el.get_attribute("aria-label") or "") + " " + (el.get_attribute("data-email") or "")
+            )
+            if found:
+                return found
+    except Exception:
+        pass
+
+    # Màn hình chọn tài khoản: đọc email trong danh sách
+    try:
+        for el in driver.find_elements(By.CSS_SELECTOR, "[data-identifier], div[data-authuser]"):
+            found = _first_email(el.get_attribute("data-identifier") or el.text or "")
+            if found:
+                return found
+    except Exception:
+        pass
+
+    return ""
+
+
 def _is_gmail_inbox_loaded(driver: WebDriver, expected_email: str = "") -> bool:
     """Kiểm tra trình duyệt đã vào hộp thư Gmail (mail.google.com) chưa."""
-    driver.implicitly_wait(0)
-    try:
-        cur_u = (driver.current_url or "").lower()
-        if "mail.google.com/mail" not in cur_u:
-            return False
-        if any(k in cur_u for k in ("accounts.google.com", "workspace.google.com", "/intl/")):
-            return False
+    with zero_implicit_wait(driver):
+        try:
+            cur_u = (driver.current_url or "").lower()
+            if "mail.google.com/mail" not in cur_u:
+                return False
+            if any(k in cur_u for k in ("accounts.google.com", "workspace.google.com", "/intl/")):
+                return False
 
-        # Nếu có expected_email, kiểm tra xem profile có đang login nhầm Gmail khác không
-        if expected_email:
-            exp_low = expected_email.strip().lower()
-            title_low = (driver.title or "").lower()
-            if "@" in title_low and exp_low not in title_low:
-                # Kiểm tra kỹ qua nút tài khoản Google ở góc phải
+            if expected_email:
+                exp_low = expected_email.strip().lower()
+                detected = detect_gmail_account(driver)
+                if detected and exp_low != detected:
+                    logger.warning(
+                        f"⚠️ Gmail đang đăng nhập '{detected}' nhưng cần '{exp_low}' -> coi như CHƯA vào đúng hộp thư"
+                    )
+                    return False
+                title_low = (driver.title or "").lower()
+                if "@" in title_low and exp_low not in title_low:
+                    return False
                 acc_els = driver.find_elements(By.CSS_SELECTOR, "a[aria-label*='@'], [data-email]")
                 for el in acc_els:
                     lbl = ((el.get_attribute("aria-label") or "") + " " + (el.get_attribute("data-email") or "")).lower()
                     if "@" in lbl and exp_low not in lbl:
                         return False
-        return True
-    except Exception:
-        return False
-    finally:
-        try:
-            driver.implicitly_wait(5)
-        except Exception:
-            pass
+            return True
+        except BrowserClosedError:
+            raise
+        except Exception as e:
+            if is_browser_closed_exception(e):
+                raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
+            return False
 
 
 def _dismiss_gmail_popups_in_context(driver: WebDriver) -> bool:
@@ -113,7 +216,7 @@ def _dismiss_gmail_popups_in_context(driver: WebDriver) -> bool:
             const DISMISS_EXACT = new Set([
                 'no thanks', 'no, thanks', 'không, cảm ơn', 'không cảm ơn',
                 'not now', 'để sau', 'got it', 'đã hiểu', 'dismiss', 'bỏ qua',
-                'ok', 'done', 'xong', 'close', 'đóng'
+                'done', 'xong', 'close', 'đóng'
             ]);
             const NO_THANKS_EXACT = new Set([
                 'no thanks', 'no, thanks', 'không, cảm ơn', 'không cảm ơn', 'not now', 'để sau'
@@ -217,8 +320,10 @@ def _dismiss_gmail_popups_in_child_frames(driver: WebDriver, depth: int = 0, max
             continue
 
     for frame in visible_frames:
+        switched = False
         try:
             driver.switch_to.frame(frame)
+            switched = True
             if _dismiss_gmail_popups_in_context(driver):
                 any_dismissed = True
             if _dismiss_gmail_popups_in_child_frames(driver, depth=depth + 1, max_depth=max_depth):
@@ -226,13 +331,14 @@ def _dismiss_gmail_popups_in_child_frames(driver: WebDriver, depth: int = 0, max
         except Exception:
             pass
         finally:
-            try:
-                driver.switch_to.parent_frame()
-            except Exception:
+            if switched:
                 try:
-                    driver.switch_to.default_content()
+                    driver.switch_to.parent_frame()
                 except Exception:
-                    pass
+                    try:
+                        driver.switch_to.default_content()
+                    except Exception:
+                        pass
     return any_dismissed
 
 
@@ -347,6 +453,32 @@ def _has_visible_google_captcha(driver: WebDriver, body_norm_low: str) -> bool:
     return False
 
 
+_GOOGLE_NON_PHONE_URL_MARKERS = (
+    "/signin/identifier",
+    "/signin/v2/identifier",
+    "/v3/signin/identifier",
+    "/accountchooser",
+    "/servicelogin",
+    "/signin/challenge/pwd",
+    "/signin/challenge/totp",
+    "/signin/challenge/kpe",
+)
+
+
+def _is_google_email_identifier_screen(driver: WebDriver, cur_url_low: str = "") -> bool:
+    """Kiểm tra trình duyệt có đang ở màn hình nhập Email đăng nhập Google (identifierId) hay không."""
+    u = (cur_url_low or (driver.current_url or "")).lower()
+    if any(k in u for k in ("/signin/identifier", "/signin/v2/identifier", "/v3/signin/identifier", "/accountchooser", "/servicelogin")):
+        return True
+    try:
+        for el in driver.find_elements(By.CSS_SELECTOR, "input#identifierId, input[name='identifier']"):
+            if el.is_displayed():
+                return True
+    except Exception:
+        pass
+    return False
+
+
 def _detect_google_manual_verification(cur_url_low: str, body_norm_low: str) -> Optional[str]:
     """
     Nhận diện màn hình Google yêu cầu xác minh thủ công (SĐT / danh tính / Captcha).
@@ -354,6 +486,8 @@ def _detect_google_manual_verification(cur_url_low: str, body_norm_low: str) -> 
     """
     if "captcha" in body_norm_low:
         return "Google yêu cầu giải Captcha"
+    if any(k in cur_url_low for k in _GOOGLE_NON_PHONE_URL_MARKERS):
+        return None
     if (
         "/signin/challenge/iap" in cur_url_low
         or "enter a phone number" in body_norm_low
@@ -390,18 +524,41 @@ def _is_skippable_google_phone_nudge(driver: WebDriver, cur_url_low: str) -> boo
 
 
 def _find_visible_phone_input(driver: WebDriver):
-    """Tìm ô nhập số điện thoại Google (tránh nhầm với ô nhập OTP/2FA)."""
+    """
+    Tìm ô nhập số điện thoại xác minh Google (tuyệt đối KHÔNG khớp ô Email đăng nhập identifierId
+    có nhãn 'Email hoặc số điện thoại' / 'Email or phone', và không khớp ô OTP/2FA).
+    """
+    try:
+        cur_u = (driver.current_url or "").lower()
+    except Exception:
+        cur_u = ""
+    if any(k in cur_u for k in _GOOGLE_NON_PHONE_URL_MARKERS):
+        return None
+    if _is_google_email_identifier_screen(driver, cur_u):
+        return None
+
     for el in driver.find_elements(
         By.CSS_SELECTOR,
-        "input#phoneNumberId, input[name='phoneNumber'], input[type='tel'], input[aria-label*='Phone' i], input[aria-label*='điện thoại' i]",
+        "input#phoneNumberId, input[name='phoneNumber'], input[type='tel']",
     ):
         try:
             if not el.is_displayed():
                 continue
+            etype = (el.get_attribute("type") or "").lower()
             eid = (el.get_attribute("id") or "").lower()
             ename = (el.get_attribute("name") or "").lower()
             ac = (el.get_attribute("autocomplete") or "").lower()
-            if eid in ("idvanyphonepin", "totppin") or ename in ("idvanyphonepin", "pin", "totppin", "code") or ac == "one-time-code":
+            aria = (el.get_attribute("aria-label") or "").lower()
+            placeholder = (el.get_attribute("placeholder") or "").lower()
+            if etype in ("email", "password", "search", "hidden"):
+                continue
+            if eid in ("identifierid", "idvanyphonepin", "totppin"):
+                continue
+            if ename in ("identifier", "email", "passwd", "password", "idvanyphonepin", "pin", "totppin", "code"):
+                continue
+            if ac in ("username", "email", "current-password", "one-time-code"):
+                continue
+            if "email" in aria or "email" in placeholder:
                 continue
             return el
         except Exception:
@@ -654,6 +811,14 @@ def _verify_google_sms_challenge(
     cur_u = (driver.current_url or "").lower()
     body_low = _normalize_prompt_text(driver.execute_script("return document.body ? document.body.innerText : '';") or "")
 
+    # Cổng khóa cứng: tuyệt đối không thuê SIM nếu đang ở màn hình đăng nhập email/mật khẩu
+    if any(k in cur_u for k in _GOOGLE_NON_PHONE_URL_MARKERS) or _is_google_email_identifier_screen(driver, cur_u):
+        logger.debug(f"Bỏ qua HupSMS: đang ở màn hình đăng nhập email/pass ({cur_u[:80]})")
+        return False
+    if any(k in body_low for k in ("email hoặc số điện thoại", "email or phone", "tiếp tục tới gmail", "to continue to gmail")):
+        logger.debug("Bỏ qua HupSMS: phát hiện form đăng nhập Email/Gmail, không phải challenge SĐT")
+        return False
+
     if _has_visible_google_captcha(driver, body_low):
         return False
     if _is_skippable_google_phone_nudge(driver, cur_u):
@@ -663,6 +828,8 @@ def _verify_google_sms_challenge(
     if phone_inp is None and _try_enter_phone_challenge_from_selection(driver, cur_u):
         cur_u = (driver.current_url or "").lower()
         body_low = _normalize_prompt_text(driver.execute_script("return document.body ? document.body.innerText : '';") or "")
+        if any(k in cur_u for k in _GOOGLE_NON_PHONE_URL_MARKERS) or _is_google_email_identifier_screen(driver, cur_u):
+            return False
         if _has_visible_google_captcha(driver, body_low):
             return False
         phone_inp = _find_visible_phone_input(driver)
@@ -670,148 +837,211 @@ def _verify_google_sms_challenge(
     if phone_inp is None:
         return False
 
+    # Xác nhận chắc chắn đây đúng là trang challenge xác minh SĐT của Google trước khi tốn tiền thuê SIM
+    is_phone_challenge_url = any(
+        k in cur_u
+        for k in (
+            "/signin/challenge/iap",
+            "/signin/challenge/ipp",
+            "/signin/challenge/idv",
+            "/idv",
+            "phoneverify",
+            "phonecollect",
+        )
+    )
+    pin_id = (phone_inp.get_attribute("id") or "").lower()
+    pin_name = (phone_inp.get_attribute("name") or "").lower()
+    is_explicit_phone_widget = pin_id == "phonenumberid" or pin_name == "phonenumber"
+    is_phone_challenge_body = any(
+        k in body_low
+        for k in (
+            "verify it's you",
+            "xác minh danh tính",
+            "xac minh danh tinh",
+            "confirm you're not a robot",
+            "xác nhận bạn không phải là rô-bốt",
+            "get a verification code",
+            "nhận mã xác minh",
+            "enter a phone number",
+            "nhập số điện thoại",
+        )
+    )
+    if not (is_phone_challenge_url or (is_explicit_phone_widget and is_phone_challenge_body)):
+        logger.warning(
+            f"⚠️ Chặn thuê SIM HupSMS: trang hiện tại không khớp challenge xác minh SĐT Google "
+            f"(url={cur_u[:90]}, input_id={pin_id!r}, input_name={pin_name!r})"
+        )
+        return False
+
     client = HupSmsClient(api_key=api_key_clean)
     attempts = max(1, int(max_attempts or 1))
     last_error = "Không xác minh được SĐT Gmail qua HupSMS"
 
-    for attempt in range(1, attempts + 1):
-        check_browser_alive(driver)
-        phone_inp = _find_visible_phone_input(driver)
-        if phone_inp is None:
-            raise LoginFailedError(last_error)
+    try:
+        for attempt in range(1, attempts + 1):
+            check_browser_alive(driver)
+            phone_inp = _find_visible_phone_input(driver)
+            if phone_inp is None and attempt > 1:
+                try:
+                    driver.back()
+                    time.sleep(2.0)
+                except Exception:
+                    pass
+                phone_inp = _find_visible_phone_input(driver)
+            if phone_inp is None:
+                raise LoginFailedError(last_error)
 
-        try:
-            order = client.rent_google_number(
-                service_id=int(hupsms_service_id or 0),
-                network=hupsms_network,
-                prefix=hupsms_prefix,
-                stop_check=lambda: check_browser_alive(driver),
+            try:
+                order = client.rent_google_number(
+                    service_id=int(hupsms_service_id or 0),
+                    network=hupsms_network,
+                    prefix=hupsms_prefix,
+                    stop_check=lambda: check_browser_alive(driver),
+                )
+            except HupSmsError as e:
+                raise LoginFailedError(f"Lỗi HupSMS không thuê được SIM VN: {e}") from e
+
+            order_id = str(order.get("orderId", "")).strip()
+            phone_local = str(order.get("phoneLocal") or order.get("phone") or "").strip()
+            phone_e164 = str(order.get("phoneE164") or phone_local).strip()
+            logger.info(
+                f"📱 [HupSMS {attempt}/{attempts}] Đã thuê {phone_local} "
+                f"({order.get('serviceName', 'Google/Gmail')} - {order.get('server', '?')}, "
+                f"{order.get('price', '?')}đ, order={order_id})"
             )
-        except HupSmsError as e:
-            raise LoginFailedError(f"HupSMS không thuê được SIM VN: {e}") from e
 
-        order_id = str(order.get("orderId", "")).strip()
-        phone_local = str(order.get("phoneLocal") or order.get("phone") or "").strip()
-        phone_e164 = str(order.get("phoneE164") or phone_local).strip()
-        logger.info(
-            f"📱 [HupSMS {attempt}/{attempts}] Đã thuê {phone_local} "
-            f"({order.get('serviceName', 'Google/Gmail')} - {order.get('server', '?')}, "
-            f"{order.get('price', '?')}đ, order={order_id})"
-        )
+            otp_screen_ready = False
+            phone_rejected_reason = ""
+            order_completed = False
+            order_cancelled = False
+            try:
+                _select_sms_delivery_option_if_present(driver)
+                _select_vn_country_and_enter_phone(driver, phone_inp, phone_e164, phone_local)
+                _click_google_phone_submit(driver, phone_inp)
 
-        otp_screen_ready = False
-        phone_rejected_reason = ""
-        order_completed = False
-        try:
-            _select_sms_delivery_option_if_present(driver)
-            _select_vn_country_and_enter_phone(driver, phone_inp, phone_e164, phone_local)
-            _click_google_phone_submit(driver, phone_inp)
+                for _ in range(12):
+                    time.sleep(1.0)
+                    check_browser_alive(driver)
+                    u_now = (driver.current_url or "").lower()
+                    b_now = _normalize_prompt_text(
+                        driver.execute_script("return document.body ? document.body.innerText : '';") or ""
+                    )
+                    if _has_visible_google_captcha(driver, b_now):
+                        client.cancel_order(order_id, ignore_errors=True)
+                        order_cancelled = True
+                        logger.warning("⚠️ Google yêu cầu giải Captcha sau khi nhập SĐT -> trả về chờ giải tay")
+                        return False
+                    if _find_visible_phone_otp_input(driver, u_now, b_now) is not None:
+                        otp_screen_ready = True
+                        break
+                    if any(k in u_now for k in ("mail.google.com/mail", "speedbump", "gds.google.com", "myaccount.google.com", "passkeyenrollment")):
+                        logger.info(f"✅ Google tự qua bước xác minh SĐT với {phone_local}!")
+                        _notify_verified_phone(on_phone_verified, phone_local)
+                        return True
+                    err_txt = _extract_google_phone_error(driver, b_now, _GOOGLE_PHONE_REJECT_KEYWORDS)
+                    if err_txt:
+                        phone_rejected_reason = err_txt
+                        break
 
-            for _ in range(12):
-                time.sleep(1.0)
-                check_browser_alive(driver)
-                u_now = (driver.current_url or "").lower()
-                b_now = _normalize_prompt_text(
+                if not otp_screen_ready:
+                    if not order_cancelled:
+                        client.cancel_order(order_id, ignore_errors=True)
+                        order_cancelled = True
+                    last_error = (
+                        f"Google từ chối số {phone_local}: {phone_rejected_reason}"
+                        if phone_rejected_reason
+                        else f"Google không chuyển sang bước nhập OTP cho số {phone_local}"
+                    )
+                    logger.warning(f"⚠️ {last_error}")
+                    if attempt < attempts:
+                        continue
+                    raise LoginFailedError(last_error)
+
+                logger.info(f"⏳ Đang chờ HupSMS nhận OTP cho {phone_local} (order={order_id}, timeout={sms_timeout}s)...")
+                otp_data = client.wait_for_otp(
+                    order_id,
+                    timeout=sms_timeout,
+                    poll_interval=4.0,
+                    auto_cancel_on_timeout=True,
+                    stop_check=lambda: check_browser_alive(driver),
+                )
+                order_completed = True
+                otp_code = str(otp_data.get("code", "")).strip()
+                logger.info(f"📩 Nhận được OTP SMS từ {phone_local}: {otp_code}")
+
+                otp_inp = _find_visible_phone_otp_input(
+                    driver,
+                    (driver.current_url or "").lower(),
+                    _normalize_prompt_text(driver.execute_script("return document.body ? document.body.innerText : '';") or ""),
+                )
+                if otp_inp is None:
+                    raise LoginFailedError("Không tìm thấy ô nhập mã OTP trên Google sau khi nhận SMS")
+
+                try:
+                    otp_inp.click()
+                    otp_inp.send_keys(Keys.CONTROL, "a")
+                    otp_inp.send_keys(Keys.BACKSPACE)
+                except Exception:
+                    pass
+                safe_send_keys(otp_inp, otp_code, delay=0.8)
+                _click_google_phone_submit(driver, otp_inp)
+
+                for _ in range(12):
+                    time.sleep(1.0)
+                    check_browser_alive(driver)
+                    u_after = (driver.current_url or "").lower()
+                    b_after = _normalize_prompt_text(
+                        driver.execute_script("return document.body ? document.body.innerText : '';") or ""
+                    )
+                    otp_err = _extract_google_phone_error(driver, b_after, _GOOGLE_OTP_REJECT_KEYWORDS)
+                    if otp_err:
+                        raise LoginFailedError(f"Google từ chối mã OTP {otp_code} ({otp_err})")
+                    if "/signin/challenge/iap" not in u_after and _find_visible_phone_otp_input(driver, u_after, b_after) is None:
+                        logger.info(f"✅ Xác minh SĐT Gmail thành công bằng HupSMS ({phone_local})!")
+                        _notify_verified_phone(on_phone_verified, phone_local)
+                        return True
+                    if any(k in u_after for k in ("mail.google.com/mail", "speedbump", "gds.google.com", "myaccount.google.com", "passkeyenrollment")):
+                        logger.info(f"✅ Xác minh SĐT Gmail thành công bằng HupSMS ({phone_local})!")
+                        _notify_verified_phone(on_phone_verified, phone_local)
+                        return True
+
+                u_final = (driver.current_url or "").lower()
+                b_final = _normalize_prompt_text(
                     driver.execute_script("return document.body ? document.body.innerText : '';") or ""
                 )
-                if _has_visible_google_captcha(driver, b_now):
-                    client.cancel_order(order_id, ignore_errors=True)
-                    raise LoginFailedError("Google yêu cầu giải Captcha sau khi nhập SĐT")
-                if _find_visible_phone_otp_input(driver, u_now, b_now) is not None:
-                    otp_screen_ready = True
-                    break
-                if any(k in u_now for k in ("mail.google.com/mail", "speedbump", "gds.google.com", "myaccount.google.com", "passkeyenrollment")):
-                    logger.info(f"✅ Google tự qua bước xác minh SĐT với {phone_local}!")
+                if (
+                    "/signin/challenge/iap" not in u_final
+                    and not _has_visible_google_captcha(driver, b_final)
+                    and not _extract_google_phone_error(driver, b_final, _GOOGLE_OTP_REJECT_KEYWORDS)
+                    and _find_visible_phone_otp_input(driver, u_final, b_final) is None
+                ):
                     _notify_verified_phone(on_phone_verified, phone_local)
                     return True
-                err_txt = _extract_google_phone_error(driver, b_now, _GOOGLE_PHONE_REJECT_KEYWORDS)
-                if err_txt:
-                    phone_rejected_reason = err_txt
-                    break
+                raise LoginFailedError(f"Đã nhập OTP {otp_code} nhưng Google vẫn giữ ở màn hình xác minh SĐT")
 
-            if not otp_screen_ready:
-                client.cancel_order(order_id, ignore_errors=True)
-                last_error = (
-                    f"Google từ chối số {phone_local}: {phone_rejected_reason}"
-                    if phone_rejected_reason
-                    else f"Google không chuyển sang bước nhập OTP cho số {phone_local}"
-                )
+            except (BrowserClosedError, LoginFailedError):
+                if not order_completed and not order_cancelled:
+                    client.cancel_order(order_id, ignore_errors=True)
+                    order_cancelled = True
+                raise
+            except HupSmsError as e:
+                if not order_cancelled and e.code not in ("OTP_TIMEOUT", "ORDER_EXPIRED", "ORDER_CANCELLED"):
+                    client.cancel_order(order_id, ignore_errors=True)
+                    order_cancelled = True
+                last_error = f"HupSMS lỗi với số {phone_local}: {e}"
                 logger.warning(f"⚠️ {last_error}")
                 if attempt < attempts:
                     continue
-                raise LoginFailedError(last_error)
-
-            logger.info(f"⏳ Đang chờ HupSMS nhận OTP cho {phone_local} (order={order_id}, timeout={sms_timeout}s)...")
-            otp_data = client.wait_for_otp(
-                order_id,
-                timeout=sms_timeout,
-                poll_interval=4.0,
-                auto_cancel_on_timeout=True,
-                stop_check=lambda: check_browser_alive(driver),
-            )
-            order_completed = True
-            otp_code = str(otp_data.get("code", "")).strip()
-            logger.info(f"📩 Nhận được OTP SMS từ {phone_local}: {otp_code}")
-
-            otp_inp = _find_visible_phone_otp_input(
-                driver,
-                (driver.current_url or "").lower(),
-                _normalize_prompt_text(driver.execute_script("return document.body ? document.body.innerText : '';") or ""),
-            )
-            if otp_inp is None:
-                raise LoginFailedError("Không tìm thấy ô nhập mã OTP trên Google sau khi nhận SMS")
-
-            try:
-                otp_inp.click()
-                otp_inp.send_keys(Keys.CONTROL, "a")
-                otp_inp.send_keys(Keys.BACKSPACE)
-            except Exception:
-                pass
-            safe_send_keys(otp_inp, otp_code, delay=0.8)
-            _click_google_phone_submit(driver, otp_inp)
-
-            for _ in range(12):
-                time.sleep(1.0)
-                check_browser_alive(driver)
-                u_after = (driver.current_url or "").lower()
-                b_after = _normalize_prompt_text(
-                    driver.execute_script("return document.body ? document.body.innerText : '';") or ""
-                )
-                otp_err = _extract_google_phone_error(driver, b_after, _GOOGLE_OTP_REJECT_KEYWORDS)
-                if otp_err:
-                    raise LoginFailedError(f"Google từ chối mã OTP {otp_code} ({otp_err})")
-                if "/signin/challenge/iap" not in u_after and _find_visible_phone_otp_input(driver, u_after, b_after) is None:
-                    logger.info(f"✅ Xác minh SĐT Gmail thành công bằng HupSMS ({phone_local})!")
-                    _notify_verified_phone(on_phone_verified, phone_local)
-                    return True
-                if any(k in u_after for k in ("mail.google.com/mail", "speedbump", "gds.google.com", "myaccount.google.com", "passkeyenrollment")):
-                    logger.info(f"✅ Xác minh SĐT Gmail thành công bằng HupSMS ({phone_local})!")
-                    _notify_verified_phone(on_phone_verified, phone_local)
-                    return True
-
-            if _find_visible_phone_otp_input(driver, (driver.current_url or "").lower(), "") is None:
-                _notify_verified_phone(on_phone_verified, phone_local)
-                return True
-            raise LoginFailedError(f"Đã nhập OTP {otp_code} nhưng Google vẫn giữ ở màn hình xác minh SĐT")
-
-        except (BrowserClosedError, LoginFailedError):
-            if not order_completed:
-                client.cancel_order(order_id, ignore_errors=True)
-            raise
-        except HupSmsError as e:
-            if e.code not in ("OTP_TIMEOUT", "ORDER_EXPIRED", "ORDER_CANCELLED"):
-                client.cancel_order(order_id, ignore_errors=True)
-            last_error = f"HupSMS lỗi với số {phone_local}: {e}"
-            logger.warning(f"⚠️ {last_error}")
-            if attempt < attempts and _find_visible_phone_input(driver) is not None:
-                continue
-            raise LoginFailedError(last_error) from e
-        except Exception as e:
-            if not order_completed:
-                client.cancel_order(order_id, ignore_errors=True)
-            if is_browser_closed_exception(e):
-                raise BrowserClosedError(str(e)) from e
-            raise LoginFailedError(f"Lỗi xác minh SĐT Gmail qua HupSMS: {e}") from e
+                raise LoginFailedError(last_error) from e
+            except Exception as e:
+                if not order_completed and not order_cancelled:
+                    client.cancel_order(order_id, ignore_errors=True)
+                    order_cancelled = True
+                if is_browser_closed_exception(e):
+                    raise BrowserClosedError(str(e)) from e
+                raise LoginFailedError(f"Lỗi xác minh SĐT Gmail qua HupSMS: {e}") from e
+    finally:
+        client.close()
 
     raise LoginFailedError(last_error)
 
@@ -827,16 +1057,27 @@ def _handle_google_post_login_prompts(
     hupsms_network: Optional[str] = None,
     hupsms_prefix: Optional[str] = None,
     on_phone_verified: Optional[Callable[[str], None]] = None,
+    hupsms_enabled: Optional[bool] = None,
 ) -> None:
     """
     Xử lý các bước xác minh Mật khẩu / 2FA / Email khôi phục / SMS SĐT (HupSMS) / Passkey / Speedbump sau khi đăng nhập Google.
     """
-    sms_key = (getattr(config, "HUPSMS_API_KEY", "") if hupsms_api_key is None else hupsms_api_key) or ""
+    sms_enabled = (
+        bool(getattr(config, "HUPSMS_ENABLED", False))
+        if hupsms_enabled is None
+        else bool(hupsms_enabled)
+    )
+    sms_key = (
+        ((getattr(config, "HUPSMS_API_KEY", "") if hupsms_api_key is None else hupsms_api_key) or "")
+        if sms_enabled
+        else ""
+    )
     sms_sid = int(getattr(config, "HUPSMS_SERVICE_ID", 0) if hupsms_service_id is None else hupsms_service_id or 0)
     sms_net = (getattr(config, "HUPSMS_NETWORK", "") if hupsms_network is None else hupsms_network) or ""
     sms_pre = (getattr(config, "HUPSMS_PREFIX", "") if hupsms_prefix is None else hupsms_prefix) or ""
     sms_timeout = int(getattr(config, "HUPSMS_SMS_TIMEOUT", 180) or 180)
     sms_retries = int(getattr(config, "HUPSMS_MAX_RETRIES", 2) or 2)
+    email_refill_attempts = 0
 
     for _ in range(8):
         check_browser_alive(driver)
@@ -849,6 +1090,40 @@ def _handle_google_post_login_prompts(
         try:
             body_txt = (driver.execute_script("return document.body ? document.body.innerText : '';") or "")
             body_low = _normalize_prompt_text(body_txt)
+
+            if any(k in body_low for k in ("wrong password", "sai mật khẩu", "mật khẩu không chính xác")):
+                raise LoginFailedError("Sai mật khẩu Gmail")
+            if any(k in body_low for k in ("account disabled", "your account has been disabled", "tài khoản đã bị vô hiệu hóa")):
+                raise LoginFailedError("Tài khoản Gmail bị vô hiệu hóa (Gmail die)")
+
+            # 0a. Nếu bị đưa về lại màn hình nhập địa chỉ Gmail (identifierId) -> điền đúng Email (không bao giờ điền SĐT!)
+            if gmail_email and email_refill_attempts < 2 and _is_google_email_identifier_screen(driver, cur_u):
+                id_inps = [
+                    e for e in driver.find_elements(By.CSS_SELECTOR, "input#identifierId, input[name='identifier']")
+                    if e.is_displayed()
+                ]
+                if id_inps:
+                    email_refill_attempts += 1
+                    logger.info(f"Điền lại địa chỉ Gmail '{gmail_email}' ở màn hình đăng nhập (lần {email_refill_attempts})...")
+                    try:
+                        id_inps[0].click()
+                        id_inps[0].send_keys(Keys.CONTROL, "a")
+                        id_inps[0].send_keys(Keys.BACKSPACE)
+                    except Exception:
+                        pass
+                    safe_send_keys(id_inps[0], gmail_email, delay=0.8)
+                    id_next = [
+                        b for b in driver.find_elements(By.CSS_SELECTOR, "#identifierNext button, #identifierNext")
+                        if b.is_displayed()
+                    ]
+                    if id_next:
+                        if not safe_click(id_next[0], delay=2.5):
+                            driver.execute_script("arguments[0].click();", id_next[0])
+                            time.sleep(2.5)
+                    else:
+                        id_inps[0].send_keys(Keys.RETURN)
+                        time.sleep(2.5)
+                    continue
 
             # 0. Nếu gặp lại màn hình nhập mật khẩu (vd sau bước challenge trước đó)
             if gmail_password:
@@ -872,17 +1147,26 @@ def _handle_google_post_login_prompts(
                         time.sleep(2.5)
                     continue
 
-            # 1. Ô nhập mã 2FA Authenticator (totpPin)
-            totp_inps = [
-                e for e in driver.find_elements(By.CSS_SELECTOR, "input#totpPin, input[name='totpPin'], input[type='tel'][autocomplete='one-time-code']")
-                if e.is_displayed()
-            ]
+            # 1. Ô nhập mã 2FA Authenticator (totpPin) — loại trừ ô SMS OTP (idvAnyPhonePin / challenge/iap)
+            totp_inps = []
+            if "/signin/challenge/iap" not in cur_u and "idvanyphone" not in cur_u:
+                for e in driver.find_elements(
+                    By.CSS_SELECTOR,
+                    "input#totpPin, input[name='totpPin'], input[type='tel'][autocomplete='one-time-code']",
+                ):
+                    if not e.is_displayed():
+                        continue
+                    eid = (e.get_attribute("id") or "").lower()
+                    ename = (e.get_attribute("name") or "").lower()
+                    if eid in ("idvanyphonepin", "phonenumberid") or ename in ("idvanyphonepin", "pin", "code", "phonenumber"):
+                        continue
+                    totp_inps.append(e)
             if totp_inps and twofa_secret:
                 rem = get_remaining_seconds(twofa_secret)
                 if rem < 5:
                     time.sleep(rem + 1)
                 code = generate_2fa_code(twofa_secret)
-                logger.info(f"Điền mã 2FA Google: {code}")
+                logger.info("Điền mã 2FA Google...")
                 safe_send_keys(totp_inps[0], code, delay=0.8)
                 next_btns = [
                     b for b in driver.find_elements(By.CSS_SELECTOR, "#totpNext button, #totpNext, button[type='button']")
@@ -923,32 +1207,37 @@ def _handle_google_post_login_prompts(
                     rec_inps[0].send_keys(Keys.RETURN)
                     time.sleep(3)
                     continue
-
-            # 3. Màn hình điều khoản / speedbump ("I understand" / "Tôi hiểu" / "I agree" / "Tôi đồng ý")
-            if any(k in cur_u for k in ("speedbump", "gaplustos", "consent")) or "i understand" in body_low or "tôi hiểu" in body_low:
-                agree_btns = [
-                    b for b in driver.find_elements(
-                        By.XPATH,
-                        "//button[contains(., 'I understand') or contains(., 'Tôi hiểu') or contains(., 'I agree') or contains(., 'Tôi đồng ý') or contains(., 'Accept')]"
-                        " | //input[@type='submit' and (@value='I understand' or @value='Tôi hiểu' or @id='confirm')]",
-                    )
-                    if b.is_displayed()
-                ]
-                if agree_btns:
-                    logger.info("Bấm xác nhận điều khoản Google ('I understand' / 'Accept')...")
-                    if not safe_click(agree_btns[0], delay=2.5):
-                        driver.execute_script("arguments[0].click();", agree_btns[0])
-                        time.sleep(2.5)
+                if rec_tiles:
                     continue
 
-            # 4. Bỏ qua lời nhắc tạo Passkey / thêm SĐT / cập nhật bảo mật ("Not now" / "Để sau" / "Skip" / "Bỏ qua" / "Cancel")
-            if any(k in cur_u for k in ("gds.google.com", "myaccount.google.com", "signin/v2/passkeyenrollment", "speedbump")) or any(
-                k in body_low for k in ("passkey", "khóa truy cập", "simplify your sign-in", "protect your account", "recovery", "home address")
+            # 3. Màn hình điều khoản / speedbump ("I understand" / "Tôi hiểu" / "Tôi đã hiểu" / "I agree" / "Tôi đồng ý")
+            if (
+                any(k in cur_u for k in ("speedbump", "gaplustos", "consent"))
+                or any(
+                    k in body_low
+                    for k in (
+                        "i understand",
+                        "tôi hiểu",
+                        "tôi đã hiểu",
+                        "welcome to your new account",
+                        "chào mừng bạn đến với tài khoản mới",
+                    )
+                )
+            ):
+                clicked_label = _click_google_terms_accept_button(driver)
+                if clicked_label:
+                    logger.info(f"Bấm xác nhận điều khoản Google ('{clicked_label}')...")
+                    continue
+
+            # 4. Bỏ qua lời nhắc tạo Passkey / thêm SĐT / cập nhật bảo mật ("Not now" / "Để sau" / "Skip" / "Bỏ qua")
+            if "/signin/challenge/" not in cur_u and (
+                any(k in cur_u for k in ("gds.google.com", "myaccount.google.com", "signin/v2/passkeyenrollment", "speedbump"))
+                or any(k in body_low for k in ("passkey", "khóa truy cập", "simplify your sign-in", "protect your account", "home address"))
             ):
                 skip_btns = [
                     b for b in driver.find_elements(
                         By.XPATH,
-                        "//button[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua' or normalize-space()='Cancel' or normalize-space()='Hủy' or .//span[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua']]"
+                        "//button[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua' or .//span[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua']]"
                         " | //a[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua']",
                     )
                     if b.is_displayed()
@@ -968,7 +1257,7 @@ def _handle_google_post_login_prompts(
             # 5. Nếu gặp xác minh SĐT / Captcha / danh tính Google
             manual_reason = _detect_google_manual_verification(cur_u, body_low)
             if manual_reason or _find_visible_phone_input(driver) is not None:
-                if sms_key.strip() and _verify_google_sms_challenge(
+                if sms_enabled and sms_key.strip() and _verify_google_sms_challenge(
                     driver,
                     hupsms_api_key=sms_key,
                     hupsms_service_id=sms_sid,
@@ -983,6 +1272,12 @@ def _handle_google_post_login_prompts(
                 reason_msg = manual_reason or "Google yêu cầu xác minh SĐT (Verify it's you)"
                 wait_cfg = max(0, int(getattr(config, "CAPTCHA_TIMEOUT", 60)))
                 max_wait = min(wait_cfg, 60)
+                # Nâng cửa sổ lên trên + đổi tiêu đề tab để Operator thấy ngay giữa nhiều luồng.
+                try:
+                    from utils.window_focus import focus_if_captcha
+                    focus_if_captcha(driver, reason=reason_msg)
+                except Exception:
+                    pass
                 logger.info(f"⏳ Phát hiện {reason_msg}, đang chờ tối đa {max_wait}s để hoàn tất...")
                 resolved = False
                 waited = 0
@@ -1006,9 +1301,14 @@ def _handle_google_post_login_prompts(
                     if any(k in u_now for k in ("mail.google.com/mail", "myaccount.google.com", "gds.google.com", "speedbump")):
                         resolved = True
                         break
-                    if not _detect_google_manual_verification(u_now, b_now):
+                    if not _detect_google_manual_verification(u_now, b_now) and _find_visible_phone_input(driver) is None:
                         resolved = True
                         break
+                try:
+                    from utils.window_focus import clear_title
+                    clear_title(driver)
+                except Exception:
+                    pass
                 if resolved:
                     if manual_entered_phone:
                         _notify_verified_phone(on_phone_verified, manual_entered_phone)
@@ -1026,6 +1326,181 @@ def _handle_google_post_login_prompts(
                 pass
 
 
+def _is_google_tos_or_post_login_screen(driver: WebDriver) -> bool:
+    """Kiểm tra trình duyệt có đang ở màn hình sau đăng nhập / điều khoản 'I understand' của Google hay không."""
+    try:
+        cur_u = (driver.current_url or "").lower()
+    except Exception:
+        return False
+    if "mail.google.com/mail" in cur_u and "accounts.google.com" not in cur_u:
+        return False
+    if any(k in cur_u for k in ("speedbump", "gaplustos", "consent", "gds.google.com", "passkeyenrollment")):
+        return True
+    try:
+        body_low = _normalize_prompt_text(
+            driver.execute_script("return document.body ? document.body.innerText : '';") or ""
+        )
+    except Exception:
+        body_low = ""
+    return any(
+        k in body_low
+        for k in (
+            "i understand",
+            "tôi hiểu",
+            "tôi đã hiểu",
+            "welcome to your new account",
+            "chào mừng bạn đến với tài khoản mới",
+        )
+    )
+
+
+def _click_google_terms_accept_button(driver: WebDriver, delay: float = 2.5) -> Optional[str]:
+    """
+    Tìm và bấm nút 'I understand' / 'Tôi hiểu' / 'Tôi đã hiểu' (ưu tiên trước 'I agree' / 'Accept').
+    Luôn scrollIntoView vào giữa màn hình trước khi bấm và fallback JS click nếu bị lớp phủ chặn (VD cửa sổ 951x511).
+    """
+    priority_xpaths = [
+        (
+            "//button[contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i understand')"
+            " or contains(., 'Tôi hiểu') or contains(., 'tôi hiểu')"
+            " or contains(., 'Tôi đã hiểu') or contains(., 'tôi đã hiểu')]"
+            " | //*[@role='button'][contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i understand')"
+            " or contains(., 'Tôi hiểu') or contains(., 'tôi hiểu')"
+            " or contains(., 'Tôi đã hiểu') or contains(., 'tôi đã hiểu')]"
+            " | //input[(@type='submit' or @type='button') and ("
+            "contains(translate(@value, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i understand')"
+            " or contains(@value, 'Tôi hiểu') or contains(@value, 'tôi hiểu')"
+            " or contains(@value, 'Tôi đã hiểu') or contains(@value, 'tôi đã hiểu')"
+            " or @id='confirm')]"
+        ),
+        (
+            "//button[contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i agree')"
+            " or contains(., 'Tôi đồng ý') or contains(., 'tôi đồng ý')"
+            " or contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'accept')"
+            " or contains(., 'Chấp nhận') or contains(., 'chấp nhận')]"
+            " | //*[@role='button'][contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i agree')"
+            " or contains(., 'Tôi đồng ý') or contains(., 'tôi đồng ý')]"
+        ),
+    ]
+    with zero_implicit_wait(driver):
+        for xp in priority_xpaths:
+            try:
+                candidates = [el for el in driver.find_elements(By.XPATH, xp) if el.is_displayed()]
+            except Exception:
+                candidates = []
+            for btn in candidates:
+                try:
+                    if btn.get_attribute("disabled") is not None:
+                        continue
+                    label = (btn.text or btn.get_attribute("value") or "I understand").strip()
+                    try:
+                        driver.execute_script(
+                            "arguments[0].scrollIntoView({block: 'center', inline: 'center'});", btn
+                        )
+                        time.sleep(0.2)
+                    except Exception:
+                        pass
+                    if not safe_click(btn, delay=delay):
+                        driver.execute_script("arguments[0].click();", btn)
+                        time.sleep(delay)
+                    return label[:60]
+                except Exception:
+                    continue
+    return None
+
+
+def accept_google_i_understand_if_present(
+    driver: WebDriver,
+    gmail_email: str = "",
+    timeout: float = 25.0,
+) -> bool:
+    """
+    Dành cho chế độ Đăng nhập thủ công (không CDP):
+    Sau khi người dùng nhập email/pass xong và tool mở lại profile, tự động vào Gmail Inbox;
+    nếu Google hiện màn hình chào mừng / điều khoản 'I understand' ('speedbump'/'gaplustos')
+    thì tự bấm 'I understand' (và bỏ qua lời nhắc Passkey 'Not now' / 'Skip' nếu có) để vào hẳn hộp thư.
+    KHÔNG bao giờ nhập mật khẩu hay thuê SMS.
+    """
+    gmail_clean = (gmail_email or "").strip()
+    try:
+        cur_u = (driver.current_url or "").lower()
+    except Exception:
+        cur_u = ""
+
+    if "mail.google.com/mail" not in cur_u and "accounts.google.com" not in cur_u and "gds.google.com" not in cur_u:
+        _safe_get(driver, GMAIL_INBOX_URL)
+        wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
+        time.sleep(2.5)
+
+    deadline = time.time() + max(5.0, float(timeout))
+    clicked_any = False
+    while time.time() < deadline:
+        check_browser_alive(driver)
+        if _is_gmail_inbox_loaded(driver, gmail_clean):
+            _dismiss_gmail_popups(driver, wait_seconds=1.0)
+            if clicked_any:
+                logger.info(f"✅ Đã tự động bấm 'I understand' và vào hộp thư Gmail ({gmail_clean})!")
+            else:
+                logger.info(f"✅ Gmail ({gmail_clean}) đã sẵn sàng trong hộp thư.")
+            return True
+
+        try:
+            cur_u = (driver.current_url or "").lower()
+        except Exception:
+            cur_u = ""
+
+        # Nếu Google đưa lại về form nhập email/password/challenge xác minh -> dừng ngay, không can thiệp
+        if _is_google_email_identifier_screen(driver, cur_u) or "/signin/challenge/" in cur_u:
+            logger.info(
+                f"ℹ️ Trang hiện tại không phải màn hình 'I understand' ({cur_u[:70]}) -> dừng bước bấm tự động."
+            )
+            return False
+
+        # Bấm 'I understand' / 'Tôi hiểu' / 'Tôi đã hiểu' / 'I agree' / 'Accept'
+        clicked_label = _click_google_terms_accept_button(driver, delay=2.5)
+        if clicked_label:
+            clicked_any = True
+            logger.info(f"✅ Đã tự động bấm '{clicked_label}' trên màn hình điều khoản Google!")
+            continue
+
+        # Nếu gặp màn hình nhắc Passkey / bảo mật phụ ('Not now' / 'Skip' / 'Để sau' / 'Bỏ qua')
+        if any(k in cur_u for k in ("gds.google.com", "myaccount.google.com", "passkeyenrollment", "speedbump")):
+            with zero_implicit_wait(driver):
+                try:
+                    skip_btns = [
+                        b for b in driver.find_elements(
+                            By.XPATH,
+                            "//button[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua' or .//span[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua']]"
+                            " | //a[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua']",
+                        )
+                        if b.is_displayed()
+                    ]
+                except Exception:
+                    skip_btns = []
+                if skip_btns:
+                    try:
+                        driver.execute_script(
+                            "arguments[0].scrollIntoView({block: 'center', inline: 'center'});", skip_btns[0]
+                        )
+                        time.sleep(0.2)
+                    except Exception:
+                        pass
+                    if not safe_click(skip_btns[0], delay=2.0):
+                        driver.execute_script("arguments[0].click();", skip_btns[0])
+                        time.sleep(2.0)
+                    clicked_any = True
+                    logger.info("Bỏ qua màn hình nhắc Passkey / Bảo mật Google ('Not now' / 'Skip')...")
+                    continue
+                if "myaccount.google.com" in cur_u:
+                    _safe_get(driver, GMAIL_INBOX_URL)
+                    time.sleep(2.5)
+                    continue
+
+        time.sleep(1.5)
+
+    return _is_gmail_inbox_loaded(driver, gmail_clean)
+
+
 def login_gmail(
     driver: WebDriver,
     gmail_email: str,
@@ -1037,12 +1512,25 @@ def login_gmail(
     hupsms_network: Optional[str] = None,
     hupsms_prefix: Optional[str] = None,
     on_phone_verified: Optional[Callable[[str], None]] = None,
+    hupsms_enabled: Optional[bool] = None,
 ) -> bool:
     """
     Bước 1a (Tab Reg Gmail): Đăng nhập tài khoản Gmail trên trình duyệt Gemlogin.
     """
     gmail_clean = (gmail_email or "").strip()
     logger.info(f"=== BƯỚC 1: Đăng nhập Gmail ({gmail_clean}) ===")
+
+    # Profile có thể còn phiên Gmail của tài khoản khác -> đăng xuất trước, tránh dùng nhầm.
+    try:
+        _stale_account = detect_gmail_account(driver)
+    except Exception:
+        _stale_account = ""
+    if _stale_account and _stale_account != gmail_clean:
+        logger.warning(
+            f"⚠️ Profile đang đăng nhập '{_stale_account}' nhưng cần '{gmail_clean}' "
+            f"-> đăng xuất rồi đăng nhập lại"
+        )
+        _sign_out_google_accounts(driver)
 
     try:
         _safe_get(driver, GMAIL_INBOX_URL)
@@ -1054,6 +1542,28 @@ def login_gmail(
             logger.info(f"✅ Gmail ({gmail_clean}) đã đăng nhập sẵn trong profile!")
             return True
 
+        # Trường hợp profile đã đăng nhập email/pass (VD sau khi Đăng nhập thủ công) nhưng Google
+        # còn dừng ở màn hình chào mừng / điều khoản 'I understand' ('speedbump'/'gaplustos')
+        if _is_google_tos_or_post_login_screen(driver):
+            logger.info("Phát hiện màn hình điều khoản / sau đăng nhập Google ('I understand') -> tự động xác nhận...")
+            _handle_google_post_login_prompts(
+                driver,
+                gmail_clean,
+                recovery_email,
+                twofa_secret,
+                gmail_password=gmail_password,
+                hupsms_api_key=hupsms_api_key,
+                hupsms_service_id=hupsms_service_id,
+                hupsms_network=hupsms_network,
+                hupsms_prefix=hupsms_prefix,
+                on_phone_verified=on_phone_verified,
+                hupsms_enabled=hupsms_enabled,
+            )
+            if _is_gmail_inbox_loaded(driver, gmail_clean):
+                _dismiss_gmail_popups(driver)
+                logger.info(f"✅ Đã xác nhận 'I understand' và vào hộp thư Gmail ({gmail_clean})!")
+                return True
+
         cur_u = (driver.current_url or "").lower()
         if "accounts.google.com" not in cur_u:
             _safe_get(driver, GOOGLE_LOGIN_URL)
@@ -1064,6 +1574,26 @@ def login_gmail(
             _dismiss_gmail_popups(driver)
             logger.info(f"✅ Gmail ({gmail_clean}) đã đăng nhập sẵn sau khi chuyển trang!")
             return True
+
+        if _is_google_tos_or_post_login_screen(driver):
+            logger.info("Phát hiện màn hình điều khoản / sau đăng nhập Google ('I understand') -> tự động xác nhận...")
+            _handle_google_post_login_prompts(
+                driver,
+                gmail_clean,
+                recovery_email,
+                twofa_secret,
+                gmail_password=gmail_password,
+                hupsms_api_key=hupsms_api_key,
+                hupsms_service_id=hupsms_service_id,
+                hupsms_network=hupsms_network,
+                hupsms_prefix=hupsms_prefix,
+                on_phone_verified=on_phone_verified,
+                hupsms_enabled=hupsms_enabled,
+            )
+            if _is_gmail_inbox_loaded(driver, gmail_clean):
+                _dismiss_gmail_popups(driver)
+                logger.info(f"✅ Đã xác nhận 'I understand' và vào hộp thư Gmail ({gmail_clean})!")
+                return True
 
         # Kiểm tra màn hình 'Choose an account' (Chọn tài khoản)
         clicked_existing_tile = False
@@ -1208,9 +1738,10 @@ def login_gmail(
             hupsms_network=hupsms_network,
             hupsms_prefix=hupsms_prefix,
             on_phone_verified=on_phone_verified,
+            hupsms_enabled=hupsms_enabled,
         )
 
-        if not _is_gmail_inbox_loaded(driver):
+        if not _is_gmail_inbox_loaded(driver, gmail_clean):
             _safe_get(driver, GMAIL_INBOX_URL)
             wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
             time.sleep(3)
@@ -1225,9 +1756,10 @@ def login_gmail(
                 hupsms_network=hupsms_network,
                 hupsms_prefix=hupsms_prefix,
                 on_phone_verified=on_phone_verified,
+                hupsms_enabled=hupsms_enabled,
             )
 
-        if _is_gmail_inbox_loaded(driver):
+        if _is_gmail_inbox_loaded(driver, gmail_clean):
             _dismiss_gmail_popups(driver, wait_seconds=2.5)
             logger.info(f"✅ Đăng nhập Gmail ({gmail_clean}) thành công!")
             return True
@@ -1251,7 +1783,8 @@ def _snapshot_forwarding_inbox_ids(forward_email: str) -> set:
     seen = set()
 
     try:
-        nmc_url = f"{TEMPMAIL_API_URL}?address={prefix}@{TEMPMAIL_DOMAIN}"
+        nmc_addr = f"{prefix}@{TEMPMAIL_DOMAIN}"
+        nmc_url = f"{TEMPMAIL_API_URL}?address={urllib.parse.quote(nmc_addr)}"
         req = urllib.request.Request(nmc_url, headers={"User-Agent": "Mozilla/5.0"})
         with urllib.request.urlopen(req, timeout=8) as resp:
             data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -1381,13 +1914,21 @@ def _fetch_nmc_fwd_browser(driver: WebDriver, forward_email: str) -> Tuple[str, 
                         time.sleep(0.5)
                         continue
                 time.sleep(2.0)
+    except BrowserClosedError:
+        raise
     except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
         logger.debug(f"Fallback web mail.nguyenmaucole.io.vn lỗi: {e}")
     finally:
         try:
             if driver.current_window_handle != main_handle and len(driver.window_handles) > 1:
                 driver.close()
-            driver.switch_to.window(main_handle)
+        except Exception:
+            pass
+        try:
+            if main_handle in driver.window_handles:
+                driver.switch_to.window(main_handle)
         except Exception:
             pass
     return "", ""
@@ -1477,13 +2018,21 @@ def _fetch_fvia_fwd_browser(driver: WebDriver, forward_email: str) -> Tuple[str,
                     safe_click(refresh_btn, delay=3.0)
                 else:
                     time.sleep(3.0)
+    except BrowserClosedError:
+        raise
     except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
         logger.debug(f"Fallback web fviainboxes.com lỗi: {e}")
     finally:
         try:
             if driver.current_window_handle != main_handle and len(driver.window_handles) > 1:
                 driver.close()
-            driver.switch_to.window(main_handle)
+        except Exception:
+            pass
+        try:
+            if main_handle in driver.window_handles:
+                driver.switch_to.window(main_handle)
         except Exception:
             pass
     return "", ""
@@ -1494,6 +2043,7 @@ def _fetch_gmail_forwarding_confirmation(
     forward_email: str,
     seen_ids: set,
     timeout: int = 120,
+    source_email: str = "",
 ) -> Tuple[str, str]:
     """
     Chờ thư xác nhận Forwarding từ Google (forwarding-noreply@google.com) gửi về forward_email.
@@ -1502,6 +2052,9 @@ def _fetch_gmail_forwarding_confirmation(
     addr = forward_email.strip().lower()
     prefix, dom = addr.split("@", 1)
     is_fvia = "fvia" in dom or "dropinboxes" in dom
+    src_low = (source_email or "").strip().lower()
+    src_local = src_low.split("@", 1)[0].strip() if "@" in src_low else ""
+    is_shared_admin = (prefix == "admin" and bool(src_low))
     logger.info(f"Đang chờ OTP / thư xác nhận Gmail Forwarding gửi về {addr} (tối đa {timeout}s)...")
 
     start_time = time.time()
@@ -1511,7 +2064,8 @@ def _fetch_gmail_forwarding_confirmation(
 
         if not is_fvia:
             try:
-                api_url = f"{TEMPMAIL_API_URL}?address={addr}"
+                nmc_addr = f"{prefix}@{TEMPMAIL_DOMAIN}"
+                api_url = f"{TEMPMAIL_API_URL}?address={urllib.parse.quote(nmc_addr)}"
                 req = urllib.request.Request(api_url, headers={"User-Agent": "Mozilla/5.0"})
                 with urllib.request.urlopen(req, timeout=10) as resp:
                     data = json.loads(resp.read().decode("utf-8", errors="ignore"))
@@ -1532,9 +2086,14 @@ def _fetch_gmail_forwarding_confirmation(
                             + str(m.get("text") or "")
                         )
                         combined_low = (subj + " " + sender + " " + body_html[:400]).lower()
+                        if is_shared_admin:
+                            full_low = (subj + " " + sender + " " + body_html).lower()
+                            if src_low not in full_low and (not src_local or src_local not in full_low):
+                                continue
                         if any(k in combined_low for k in ("forwarding", "chuyển tiếp", "google", "gmail", "xác nhận")):
                             code, vf_link = _extract_gmail_fwd_code_and_link(subj, body_html)
                             if code or vf_link:
+                                seen_ids.add(f"nmc:{mid}")
                                 logger.info(f"✅ Đã nhận OTP/thư xác nhận Gmail Forwarding (code={code or 'N/A'})")
                                 return code, vf_link
                         seen_ids.add(f"nmc:{mid}")
@@ -1571,15 +2130,16 @@ def _fetch_gmail_forwarding_confirmation(
                                 headers={"User-Agent": "Mozilla/5.0"},
                                 timeout=10,
                             )
-                            body_html = ""
-                            if br.status_code == 200:
-                                try:
-                                    rj = br.json()
-                                    body_html = rj if isinstance(rj, str) else str(rj.get("result", "") or "")
-                                except Exception:
-                                    body_html = br.text
+                            if br.status_code != 200:
+                                continue
+                            try:
+                                rj = br.json()
+                                body_html = rj if isinstance(rj, str) else str(rj.get("result", "") or "")
+                            except Exception:
+                                body_html = br.text
                             code, vf_link = _extract_gmail_fwd_code_and_link(subj, body_html)
                             if code or vf_link:
+                                seen_ids.add(f"fvia:{mid}")
                                 logger.info(f"✅ Đã nhận OTP/thư xác nhận Gmail Forwarding trên {dom} (code={code or 'N/A'})")
                                 return code, vf_link
                         seen_ids.add(f"fvia:{mid}")
@@ -1947,7 +2507,6 @@ def _find_existing_forwarding_row_email(
             _push(m.group(1))
 
         if row_tr is not None:
-            _push(row_tr.text or "")
             try:
                 row_html = row_tr.get_attribute("innerHTML") or ""
                 row_html_no_sel = re.sub(r"<select\b[^>]*>[\s\S]*?</select>", " ", row_html, flags=re.IGNORECASE)
@@ -1997,6 +2556,7 @@ def _handle_gmail_forwarding_popups(
     """
     clicked_ok_alert = False
     seen_pop_sig = set()
+    pwd_submitted_handles: Dict[str, int] = {}
     for attempt_idx in range(28):
         time.sleep(1.0)
         check_browser_alive(driver)
@@ -2086,7 +2646,8 @@ def _handle_gmail_forwarding_popups(
                         e for e in driver.find_elements(By.CSS_SELECTOR, "input[name='Passwd'], input[type='password']")
                         if e.is_displayed()
                     ]
-                    if pwd_els and gmail_password:
+                    if pwd_els and gmail_password and pwd_submitted_handles.get(pop_h, 0) < 2:
+                        pwd_submitted_handles[pop_h] = pwd_submitted_handles.get(pop_h, 0) + 1
                         logger.info("Popup xác thực Gmail Forwarding yêu cầu nhập lại mật khẩu...")
                         safe_send_keys(pwd_els[0], gmail_password, delay=0.8)
                         next_btns = [
@@ -2108,6 +2669,9 @@ def _handle_gmail_forwarding_popups(
                     ]
                     if totp_els and twofa_secret:
                         logger.info("Popup xác thực Gmail Forwarding yêu cầu nhập mã 2FA...")
+                        rem = get_remaining_seconds(twofa_secret)
+                        if rem < 5:
+                            time.sleep(rem + 1)
                         code = generate_2fa_code(twofa_secret)
                         safe_send_keys(totp_els[0], code, delay=0.8)
                         totp_els[0].send_keys(Keys.RETURN)
@@ -2202,20 +2766,69 @@ def _handle_gmail_forwarding_popups(
             logger.info("Đã đóng hộp thoại 'OK' sau khi gửi OTP xác nhận Gmail Forwarding")
 
 
+def _has_legacy_unverified_inline_fwd_input(driver: WebDriver) -> bool:
+    """
+    Phát hiện trạng thái lỗi của Gmail Workspace khi F5 trực tiếp tại #settings/fwdandpop:
+    - Không có nút 'Add a forwarding address' (input[act='add'])
+    - Không có <select> chứa email chuyển tiếp đã xác minh
+    - Hiện ô <input type='text' maxlength='96'> rỗng (value='' hoặc '\\n\\n')
+    Nếu điền thẳng email chưa xác minh vào ô này và bấm Save Changes, Gmail sẽ báo:
+    'Error: Invalid forwarding address. Your preferences have not been saved.'
+    Cách khắc phục: F5 tại #inbox rồi chuyển sang #settings/fwdandpop bằng window.location.hash.
+    """
+    try:
+        return bool(
+            driver.execute_script(
+                r"""
+                const addBtn = document.querySelector("input[act='add']");
+                if (addBtn && addBtn.getBoundingClientRect().width > 0) return false;
+                const r1 = document.querySelector("input[name='sx_em'][value='1']");
+                if (!r1) return false;
+                const tr = r1.closest('tr');
+                if (!tr) return false;
+                const inp = tr.querySelector("input[type='text'], input[maxlength='96']");
+                if (!inp || inp.getBoundingClientRect().width === 0) return false;
+                const val = (inp.value || '').trim();
+                return !val || !val.includes('@');
+                """
+            )
+        )
+    except Exception:
+        return False
+
+
 def _reload_gmail_fwd_settings(driver: WebDriver) -> None:
-    """Reload thật sự trang #settings/fwdandpop (tránh bị Chrome bỏ qua do trùng hash URL)."""
+    """
+    Reload trang cài đặt #settings/fwdandpop bằng cách F5 tại #inbox trước rồi chuyển hash
+    sang #settings/fwdandpop. Tránh F5 trực tiếp trên #settings/fwdandpop vì Gmail Workspace
+    sẽ render ô <input maxlength='96' value='\\n\\n'> làm ẩn nút 'Add a forwarding address'
+    và gây lỗi 'Invalid forwarding address'.
+    """
     cur = (driver.current_url or "").lower()
-    if "mail.google.com" in cur:
+    if "mail.google.com/mail" in cur:
+        try:
+            driver.execute_script("window.location.hash = '#inbox';")
+            time.sleep(0.4)
+        except Exception:
+            _safe_get(driver, GMAIL_INBOX_URL)
         try:
             driver.refresh()
             wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
         except Exception:
             pass
-    if "#settings/fwdandpop" not in (driver.current_url or "").lower():
-        _safe_get(driver, GMAIL_FWD_SETTINGS_URL)
+    else:
+        _safe_get(driver, GMAIL_INBOX_URL)
         wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
+
+    time.sleep(2.0)
+    _dismiss_gmail_popups(driver)
+    try:
+        driver.execute_script("window.location.hash = '#settings/fwdandpop';")
+    except Exception:
+        _safe_get(driver, GMAIL_FWD_SETTINGS_URL)
     _wait_for_fwd_settings_ready(driver, timeout=15)
     time.sleep(1.5)
+    _dismiss_gmail_popups(driver)
 
 
 def _find_inline_forwarding_input(row_tr) -> Optional[object]:
@@ -2308,7 +2921,10 @@ def _enable_and_save_gmail_forwarding(
             for sel_el in selects:
                 opts = sel_el.find_elements(By.TAG_NAME, "option")
                 for idx, opt in enumerate(opts):
-                    opt_combined = ((opt.text or "") + " " + (opt.get_attribute("value") or "")).lower()
+                    opt_txt = unicodedata.normalize("NFC", (opt.text or "")).strip().lower()
+                    if any(k in opt_txt for k in ("xóa ", "xoá ", "remove ", "delete ", "đang chờ", "pending", "in use")):
+                        continue
+                    opt_combined = (opt_txt + " " + unicodedata.normalize("NFC", opt.get_attribute("value") or "").strip().lower())
                     if forward_email.lower() in opt_combined:
                         Select(sel_el).select_by_index(idx)
                         try:
@@ -2388,6 +3004,33 @@ def _enable_and_save_gmail_forwarding(
         else:
             logger.info("ℹ️ Nút 'Lưu thay đổi' đang mờ (cài đặt Forwarding tới địa chỉ này đã được lưu sẵn)")
 
+    # Gmail từ chối ngay khi bấm Lưu -> báo rõ, đừng thử lại mù.
+    # Triệu chứng thật (Operator gặp 27/11): "Invalid forwarding address. Your preferences
+    # have not been saved." Nguyên nhân thường là: địa chỉ đã có trong danh sách nhưng CHƯA
+    # xác minh, hoặc admin Google Workspace của tên miền nguồn chặn chuyển tiếp ra ngoài.
+    try:
+        page_text = (
+            driver.execute_script("return (document.body && document.body.innerText) || '';") or ""
+        ).lower()
+    except BrowserClosedError:
+        raise
+    except Exception as e:
+        if is_browser_closed_exception(e):
+            raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
+        page_text = ""
+    for marker in (
+        "invalid forwarding address",
+        "preferences have not been saved",
+        "địa chỉ chuyển tiếp không hợp lệ",
+    ):
+        if marker in page_text:
+            _click_gmail_dialog_button(driver, ("ok", "đã hiểu", "đóng", "close"), name_attrs=("ok",))
+            logger.error(
+                f"⛔ Gmail từ chối địa chỉ chuyển tiếp '{forward_email}' ({marker}). "
+                "Nguyên nhân: địa chỉ chưa được thêm & xác minh qua nút 'Add a forwarding address' + link vf-."
+            )
+            return False
+
     if filled_inline_input:
         verified_after_save = forward_email.lower() in _get_forwarding_select_emails(driver)
         if not verified_after_save:
@@ -2440,7 +3083,10 @@ def setup_gmail_forwarding(
     twofa_secret: str = "",
     hupsms_api_key: Optional[str] = None,
     hupsms_service_id: Optional[int] = None,
+    hupsms_network: Optional[str] = None,
+    hupsms_prefix: Optional[str] = None,
     on_phone_verified: Optional[Callable[[str], None]] = None,
+    hupsms_enabled: Optional[bool] = None,
 ) -> str:
     """
     Bước 1b (Tab Reg Gmail): Cài đặt chuyển tiếp thư từ Gmail về <prefix>@<target_domain> (mặc định @nguyenmaucole.io.vn).
@@ -2452,11 +3098,19 @@ def setup_gmail_forwarding(
 
     prefix = gmail_email.split("@")[0].strip().lower()
     target_dom = (target_domain or TEMPMAIL_DOMAIN).strip().lstrip("@").lower()
-    forward_email = f"{prefix}@{target_dom}"
+    forward_email = target_dom if "@" in target_dom else f"{prefix}@{target_dom}"
     logger.info(f"=== Cài đặt Gmail Forwarding ({gmail_email} -> {forward_email}) ===")
 
-    try:
-        if not _is_gmail_inbox_loaded(driver):
+    # Gán nhầm tài khoản: profile còn phiên Gmail của tài khoản khác (dòng trước để lại).
+    # Xử lý: đăng xuất -> đăng nhập lại bằng email của sheet -> kiểm tra lại; vẫn lệch thì mới báo lỗi.
+    detected_account = detect_gmail_account(driver)
+    if detected_account and detected_account != (gmail_email or "").strip().lower():
+        logger.warning(
+            f"⚠️ Gmail đang đăng nhập '{detected_account}' nhưng dòng này cần '{gmail_email}' "
+            f"-> đăng xuất và đăng nhập lại cho đúng tài khoản"
+        )
+        _sign_out_google_accounts(driver)
+        try:
             login_gmail(
                 driver,
                 gmail_email,
@@ -2465,28 +3119,49 @@ def setup_gmail_forwarding(
                 twofa_secret,
                 hupsms_api_key=hupsms_api_key,
                 hupsms_service_id=hupsms_service_id,
+                hupsms_network=hupsms_network,
+                hupsms_prefix=hupsms_prefix,
                 on_phone_verified=on_phone_verified,
+                hupsms_enabled=hupsms_enabled,
+            )
+        except TypeError:
+            # Chữ ký login_gmail có thể không nhận đủ tham số HupSMS ở bản cũ
+            login_gmail(driver, gmail_email, gmail_password, recovery_email, twofa_secret)
+        detected_after = detect_gmail_account(driver)
+        if detected_after and detected_after != (gmail_email or "").strip().lower():
+            message = (
+                f"Sau khi đăng xuất/đăng nhập lại, Gmail vẫn là '{detected_after}' "
+                f"(cần '{gmail_email}') -> dừng dòng để tránh gán nhầm"
+            )
+            logger.error(f"❌ {message}")
+            raise LoginFailedError(message)
+
+    try:
+        if not _is_gmail_inbox_loaded(driver, gmail_email):
+            login_gmail(
+                driver,
+                gmail_email,
+                gmail_password,
+                recovery_email,
+                twofa_secret,
+                hupsms_api_key=hupsms_api_key,
+                hupsms_service_id=hupsms_service_id,
+                hupsms_network=hupsms_network,
+                hupsms_prefix=hupsms_prefix,
+                on_phone_verified=on_phone_verified,
+                hupsms_enabled=hupsms_enabled,
             )
 
         _dismiss_gmail_popups(driver)
-        _safe_get(driver, GMAIL_FWD_SETTINGS_URL)
+        try:
+            driver.execute_script("window.location.hash = '#settings/fwdandpop';")
+        except Exception:
+            _safe_get(driver, GMAIL_FWD_SETTINGS_URL)
         wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
         _dismiss_gmail_popups(driver)
-        if not _wait_for_fwd_settings_ready(driver, timeout=12):
-            _dismiss_gmail_popups(driver)
-            try:
-                driver.execute_script("window.location.hash = '#settings/fwdandpop';")
-            except Exception:
-                pass
-            if not _wait_for_fwd_settings_ready(driver, timeout=6):
-                _safe_get(driver, GMAIL_FWD_SETTINGS_URL)
-                try:
-                    driver.refresh()
-                except Exception:
-                    pass
-                wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
-                _dismiss_gmail_popups(driver)
-                _wait_for_fwd_settings_ready(driver, timeout=12)
+        if not _wait_for_fwd_settings_ready(driver, timeout=12) or _has_legacy_unverified_inline_fwd_input(driver):
+            logger.info("Trang #settings/fwdandpop đang ở chế độ inline ẩn nút Add -> Reload qua #inbox để hiển thị nút 'Add a forwarding address'...")
+            _reload_gmail_fwd_settings(driver)
         time.sleep(1.2)
         _dismiss_gmail_popups(driver)
 
@@ -2517,23 +3192,24 @@ def setup_gmail_forwarding(
                 return forward_email
 
         # Kiểm tra xem địa chỉ đã được thêm trước đó và đang chờ xác minh (nhập OTP hoặc chờ bấm link 'Gửi lại email') chưa
-        driver.implicitly_wait(0)
         needs_code_verify_only = False
-        try:
-            page_txt = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").lower()
-            has_pending_resend = any(
-                e.is_displayed()
-                for e in driver.find_elements(
-                    By.XPATH,
-                    "//*[@act='resend'] | //*[self::span or self::a or self::button][normalize-space()='Gửi lại email' or normalize-space()='Re-send email']",
+        with zero_implicit_wait(driver):
+            try:
+                page_txt = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").lower()
+                has_pending_resend = any(
+                    e.is_displayed()
+                    for e in driver.find_elements(
+                        By.XPATH,
+                        "//*[@act='resend'] | //*[self::span or self::a or self::button][normalize-space()='Gửi lại email' or normalize-space()='Re-send email']",
+                    )
                 )
-            )
-            if forward_email.lower() in page_txt and (_find_fwd_verify_code_input(driver) is not None or has_pending_resend):
-                needs_code_verify_only = True
-        except Exception:
-            pass
-        finally:
-            driver.implicitly_wait(5)
+                if forward_email.lower() in page_txt and (_find_fwd_verify_code_input(driver) is not None or has_pending_resend):
+                    needs_code_verify_only = True
+            except BrowserClosedError:
+                raise
+            except Exception as e_chk:
+                if is_browser_closed_exception(e_chk):
+                    raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e_chk}") from e_chk
 
         seen_ids = _snapshot_forwarding_inbox_ids(forward_email)
 
@@ -2558,11 +3234,25 @@ def setup_gmail_forwarding(
                         condition="clickable",
                     )
                 if not add_btn:
-                    # Một số tài khoản Workspace không có nút 'Add a forwarding address' mà hiển thị sẵn ô <input type='text'> inline
-                    if _enable_and_save_gmail_forwarding(
-                        driver, forward_email, force_reload=False, allow_fill_inline_input=True
-                    ):
-                        return forward_email
+                    logger.info("Chưa thấy nút 'Add a forwarding address' -> Reload qua #inbox rồi tìm lại...")
+                    _reload_gmail_fwd_settings(driver)
+                    add_btn = wait_for_element(
+                        driver,
+                        By.CSS_SELECTOR,
+                        "input[act='add']",
+                        timeout=8,
+                        condition="clickable",
+                    )
+                    if not add_btn:
+                        add_btn = wait_for_element(
+                            driver,
+                            By.XPATH,
+                            "//input[@type='button' and (contains(@value, 'forwarding') or contains(@value, 'chuyển tiếp'))]"
+                            " | //button[contains(., 'Add a forwarding') or contains(., 'Thêm địa chỉ chuyển tiếp')]",
+                            timeout=4,
+                            condition="clickable",
+                        )
+                if not add_btn:
                     logger.error("Không tìm thấy nút 'Thêm địa chỉ chuyển tiếp' / 'Add a forwarding address'")
                     return ""
 
@@ -2598,6 +3288,50 @@ def setup_gmail_forwarding(
             else:
                 logger.info("Đã bấm nút 'Tiếp theo' / 'Next' trong hộp thoại Thêm địa chỉ chuyển tiếp")
 
+            # Gmail có thể trả: "You already have the forwarding address <email>.
+            # Please enter a new forwarding email address." — nghĩa là địa chỉ này ĐÃ tồn tại
+            # trong hồ sơ forwarding của tài khoản. Xử lý:
+            #   - nếu đã nằm trong danh sách đã xác minh -> bật chuyển tiếp & lưu, coi như XONG
+            #   - nếu chỉ đang chờ xác minh -> coi như forwarding chưa dùng được, trả "" để tầng
+            #     trên chuyển sang đọc OTP/link trực tiếp từ Gmail (không bắt Operator thêm email)
+            try:
+                dlg_text = ""
+                for _dlg in driver.find_elements(
+                    By.CSS_SELECTOR, "div[role='dialog'], div[role='alertdialog']"
+                ):
+                    if _dlg.is_displayed():
+                        dlg_text += " " + (_dlg.text or "")
+                dlg_low = unicodedata.normalize("NFC", dlg_text).lower()
+                already_exists = (
+                    "already have the forwarding address" in dlg_low
+                    or "đã có địa chỉ chuyển tiếp" in dlg_low
+                    or "please enter a new forwarding" in dlg_low
+                )
+                if already_exists:
+                    logger.warning(
+                        f"⚠️ Gmail báo ĐÃ CÓ địa chỉ forwarding '{forward_email}' "
+                        f"-> không thêm lại; kiểm tra danh sách đã xác minh."
+                    )
+                    _click_gmail_dialog_button(driver, ("cancel", "hủy", "huỷ"), name_attrs=())
+                    time.sleep(1.0)
+                    verified_emails = _get_forwarding_select_emails(driver)
+                    if forward_email.lower() in verified_emails:
+                        logger.info(
+                            f"ℹ️ '{forward_email}' đã có trong danh sách đã xác minh -> "
+                            f"bật chuyển tiếp và lưu (không cần thêm mới)."
+                        )
+                        if _enable_and_save_gmail_forwarding(
+                            driver, forward_email, force_reload=True, allow_fill_inline_input=True
+                        ):
+                            return forward_email
+                    logger.warning(
+                        "⚠️ Địa chỉ forwarding tồn tại nhưng CHƯA xác minh / chưa bật được -> "
+                        "dòng này sẽ đọc OTP/link trực tiếp từ Gmail."
+                    )
+                    return ""
+            except Exception as _ex:
+                logger.debug(f"Không kiểm tra được thông báo 'already have forwarding': {_ex}")
+
             _handle_gmail_forwarding_popups(driver, main_handle, handles_before, gmail_password, twofa_secret)
         else:
             # Địa chỉ đang chờ xác nhận -> bấm 'Gửi lại email' / 'Re-send email' ([act='resend']) nếu có
@@ -2621,8 +3355,10 @@ def setup_gmail_forwarding(
             except Exception as e_rs:
                 logger.debug(f"Lỗi khi bấm Gửi lại email xác nhận: {e_rs}")
 
-        # Lấy OTP / mã xác nhận & link xác nhận từ <prefix>@nguyenmaucole.io.vn (hoặc @fviainboxes.com)
-        conf_code, vf_link = _fetch_gmail_forwarding_confirmation(driver, forward_email, seen_ids, timeout=120)
+        # Lấy OTP / mã xác nhận & link xác nhận từ <prefix>@nguyenmaucole.io.vn / @fviainboxes.com / admin@nguyenmaucole.io.vn
+        conf_code, vf_link = _fetch_gmail_forwarding_confirmation(
+            driver, forward_email, seen_ids, timeout=120, source_email=gmail_email
+        )
         if not conf_code and not vf_link:
             logger.error(f"Không nhận được OTP / thư xác nhận chuyển tiếp Gmail tại {forward_email}")
             return ""
@@ -2669,6 +3405,7 @@ def setup_gmail_forwarding(
                         confirmed = False
 
         # Cách 2: Fallback mở link xác nhận vf-... trong tab mới và bấm 'Confirm' / 'Xác nhận' nếu Cách 1 chưa xác minh xong
+        vf_page_text = ""
         if not confirmed and vf_link:
             main_h = driver.current_window_handle
             try:
@@ -2696,42 +3433,42 @@ def setup_gmail_forwarding(
                         driver.execute_script("arguments[0].click();", cbtn)
                         time.sleep(2.0)
 
-                    # Nếu vẫn còn nút Confirm/Xác nhận trên form -> thử JS click + form.submit()
                     def _poll_vf_status(max_loops: int = 8) -> Tuple[str, bool]:
                         txt = ""
                         done_ok = False
-                        for _ in range(max_loops):
-                            try:
-                                txt = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").strip()
-                            except Exception:
-                                txt = ""
-                            low = unicodedata.normalize("NFC", txt).lower()
-                            still_form = any(
-                                b.is_displayed()
-                                for b in driver.find_elements(
-                                    By.XPATH,
-                                    "//input[@type='submit' and (@value='Confirm' or @value='Xác nhận')]"
-                                    " | //button[normalize-space()='Confirm' or normalize-space()='Xác nhận']",
+                        with zero_implicit_wait(driver):
+                            for _ in range(max_loops):
+                                try:
+                                    txt = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").strip()
+                                except Exception:
+                                    txt = ""
+                                low = unicodedata.normalize("NFC", txt).lower()
+                                still_form = any(
+                                    b.is_displayed()
+                                    for b in driver.find_elements(
+                                        By.XPATH,
+                                        "//input[@type='submit' and (@value='Confirm' or @value='Xác nhận')]"
+                                        " | //button[normalize-space()='Confirm' or normalize-space()='Xác nhận']",
+                                    )
                                 )
-                            )
-                            if any(
-                                k in low
-                                for k in (
-                                    "may now forward",
-                                    "confirmation success",
-                                    "xác nhận thành công",
-                                    "đã xác nhận",
-                                    "giờ có thể chuyển tiếp",
-                                    "bây giờ có thể chuyển tiếp",
-                                    "success!",
-                                )
-                            ):
-                                done_ok = True
-                                break
-                            if not still_form and txt and "vui lòng xác nhận" not in low and "please confirm" not in low:
-                                done_ok = True
-                                break
-                            time.sleep(0.6)
+                                if any(
+                                    k in low
+                                    for k in (
+                                        "may now forward",
+                                        "confirmation success",
+                                        "xác nhận thành công",
+                                        "đã xác nhận",
+                                        "giờ có thể chuyển tiếp",
+                                        "bây giờ có thể chuyển tiếp",
+                                        "success!",
+                                    )
+                                ):
+                                    done_ok = True
+                                    break
+                                if not still_form and txt and "vui lòng xác nhận" not in low and "please confirm" not in low:
+                                    done_ok = True
+                                    break
+                                time.sleep(0.6)
                         return txt, done_ok
 
                     vf_done_text, vf_ok = _poll_vf_status(8)
@@ -2758,6 +3495,7 @@ def setup_gmail_forwarding(
                         except Exception as e_sub:
                             logger.debug(f"Lỗi khi submit lại form vf-: {e_sub}")
 
+                    vf_page_text = vf_done_text
                     logger.info(
                         f"Kết quả trang vf- (url={driver.current_url[:75]}, ok={vf_ok}): "
                         f"{vf_done_text[:180].replace(chr(10), ' ')}"
@@ -2765,8 +3503,8 @@ def setup_gmail_forwarding(
                     if vf_ok:
                         confirmed = True
                 else:
-                    # Một số trường hợp trang vf-... tự xác nhận ngay khi mở
                     b_vf = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").strip()
+                    vf_page_text = b_vf
                     logger.info(
                         f"Trang vf- không có nút Confirm (url={driver.current_url[:75]}): "
                         f"{b_vf[:180].replace(chr(10), ' ')}"
@@ -2775,18 +3513,49 @@ def setup_gmail_forwarding(
                     if any(k in b_vf_low for k in ("may now forward", "confirmation success", "xác nhận thành công", "đã xác nhận", "giờ có thể chuyển tiếp", "bây giờ có thể chuyển tiếp", "success!")):
                         logger.info("✅ Trang link Gmail Forwarding đã xác nhận thành công!")
                         confirmed = True
+            except BrowserClosedError:
+                raise
             except Exception as e:
+                if is_browser_closed_exception(e):
+                    raise BrowserClosedError(f"Trình duyệt đã bị đóng: {e}") from e
                 logger.warning(f"Lỗi khi mở link xác nhận Gmail Forwarding: {e}")
             finally:
+                if not vf_page_text:
+                    try:
+                        vf_page_text = driver.execute_script("return document.body ? document.body.innerText : '';") or ""
+                    except Exception:
+                        vf_page_text = ""
                 try:
                     if driver.current_window_handle != main_h and len(driver.window_handles) > 1:
                         driver.close()
-                    driver.switch_to.window(main_h)
+                except Exception:
+                    pass
+                try:
+                    if main_h in driver.window_handles:
+                        driver.switch_to.window(main_h)
                 except Exception:
                     pass
 
         if not confirmed:
-            logger.error("Không thể xác minh OTP hoặc link Gmail Forwarding")
+            try:
+                body_now = unicodedata.normalize(
+                    "NFC",
+                    (vf_page_text or "") + "\n" + (driver.execute_script("return document.body ? document.body.innerText : '';") or ""),
+                ).lower()
+            except Exception:
+                body_now = unicodedata.normalize("NFC", vf_page_text or "").lower()
+            temporary_block = any(
+                key in body_now
+                for key in ("lỗi tạm thời", "tạm thời không sử dụng được", "temporarily unavailable",
+                            "try again sign out", "error 400", "(400)")
+            )
+            if temporary_block:
+                logger.warning(
+                    "⚠️ Google trả 'Lỗi tạm thời (400)' cho link xác nhận forwarding -> "
+                    "coi như KHÔNG cài được forwarding, chuyển sang đọc OTP/link trực tiếp từ Gmail."
+                )
+            else:
+                logger.error("Không thể xác minh OTP hoặc link Gmail Forwarding")
             return ""
 
         # Bước cuối: Chọn forward_email trong dropdown (hoặc điền ô inline Workspace), tích 'Chuyển tiếp bản sao...' và bấm 'Lưu thay đổi'
