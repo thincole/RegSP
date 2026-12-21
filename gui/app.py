@@ -962,6 +962,7 @@ class AutoLoginApp:
                 return
 
             dlg = tk.Toplevel(self.root)
+            dlg.withdraw()
             dlg.title(f"Đăng nhập Gmail thủ công - Dòng {row_index} ({profile_name})")
             dlg.attributes("-topmost", True)
             dlg.resizable(False, False)
@@ -979,8 +980,7 @@ class AutoLoginApp:
                 frm,
                 text=(
                     "Trình duyệt đang mở ở chế độ THƯỜNG (không CDP). "
-                    "Bấm Ctrl+V từng bước (Email → Mật khẩu → 2FA); tới màn 'I understand' chỉ cần bấm 'Đã xong' "
-                    "(hoặc đóng trình duyệt), tool sẽ tự bấm 'I understand' giúp bạn."
+                    "Bấm Ctrl+V từng bước (Email → Mật khẩu → 2FA), xong bấm 'Đã xong' hoặc đóng trình duyệt."
                 ),
                 foreground="#444444",
                 wraplength=480,
@@ -1189,6 +1189,30 @@ class AutoLoginApp:
             ).pack(side=tk.LEFT, padx=6)
 
             dlg.protocol("WM_DELETE_WINDOW", lambda: _finish("done"))
+
+            # Đặt hộp thoại hỗ trợ LUÔN ở góc trên-trái Màn hình 1 (cùng màn với trình duyệt login tay)
+            try:
+                from utils.screens import manual_login_monitor1_layout
+                m1 = manual_login_monitor1_layout()
+                mon = m1.get("monitor") or {}
+                dpos = m1.get("dialog") or {}
+                dlg.update_idletasks()
+                dw = dlg.winfo_reqwidth() or 500
+                dh = dlg.winfo_reqheight() or 240
+                mx = int(mon.get("x", 0))
+                my = int(mon.get("y", 0))
+                mw = int(mon.get("width", 1920))
+                mh = int(mon.get("height", 1040))
+                dx = max(mx, min(int(dpos.get("x", mx + 16)), mx + max(0, mw - dw)))
+                dy = max(my, min(int(dpos.get("y", my + 36)), my + max(0, mh - dh)))
+                dlg.geometry(f"+{dx}+{dy}")
+            except Exception:
+                pass
+            try:
+                dlg.deiconify()
+                dlg.lift()
+            except Exception:
+                pass
 
             # Tự copy mục đầu tiên (Email) ngay khi hộp thoại mở
             if clip_queue:

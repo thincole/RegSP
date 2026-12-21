@@ -1457,6 +1457,227 @@ def wait_profile_closed(profile_id: str, pid: Optional[int] = None, timeout: flo
     time.sleep(1.0)
 
 
+def _patch_profile_window_placement(
+    profile_id: str,
+    win_rect: Dict,
+    provider: str = "aptmbrowser",
+) -> None:
+    """
+    Ghi sẵn vị trí & kích thước cửa sổ (`browser.window_placement`) vào Default/Preferences
+    của profile trước khi mở, giúp Chrome không khôi phục vị trí cũ ở Màn 2.
+    """
+    if not win_rect:
+        return
+    if provider in ("aptmbrowser", "shardbrowser"):
+        profile_path = _get_aptmbrowser_profile_dir(profile_id)
+    else:
+        profile_path = _profile_paths.get(str(profile_id), "")
+        if not profile_path:
+            base_profiles_dir = os.getenv("GEMLOGIN_PROFILES_DIR", r"F:\gemlogin\profiles")
+            default_dir = os.path.join(base_profiles_dir, str(profile_id))
+            if os.path.isdir(default_dir):
+                profile_path = default_dir
+
+    if not profile_path:
+        return
+
+    pref_file = os.path.join(os.path.normpath(profile_path), "Default", "Preferences")
+    if not os.path.isfile(pref_file):
+        return
+
+    try:
+        with open(pref_file, "r", encoding="utf-8") as f:
+            prefs = json.load(f)
+        if not isinstance(prefs, dict):
+            return
+
+        bx = int(win_rect["x"])
+        by = int(win_rect["y"])
+        bw = int(win_rect["width"])
+        bh = int(win_rect["height"])
+
+        browser_cfg = prefs.setdefault("browser", {})
+        if not isinstance(browser_cfg, dict):
+            browser_cfg = {}
+            prefs["browser"] = browser_cfg
+
+        wp = browser_cfg.get("window_placement")
+        wp = dict(wp) if isinstance(wp, dict) else {}
+        wa = win_rect.get("workArea")
+        if isinstance(wa, dict) and all(k in wa for k in ("x", "y", "width", "height")):
+            wp["work_area_left"] = int(wa["x"])
+            wp["work_area_top"] = int(wa["y"])
+            wp["work_area_right"] = int(wa["x"]) + int(wa["width"])
+            wp["work_area_bottom"] = int(wa["y"]) + int(wa["height"])
+        wp.update({
+            "left": bx,
+            "top": by,
+            "right": bx + bw,
+            "bottom": by + bh,
+            "maximized": False,
+            "docked": False,
+        })
+        browser_cfg["window_placement"] = wp
+
+        with open(pref_file, "w", encoding="utf-8") as f:
+            json.dump(prefs, f, ensure_ascii=False)
+    except Exception as exc:
+        logger.debug(f"Không thể cập nhật window_placement cho profile {profile_id}: {exc}")
+
+
+def move_process_window_to_rect(
+    pid: Optional[int],
+    win_rect: Dict,
+    timeout: float = 5.0,
+) -> bool:
+    """
+    Tìm cửa sổ trình duyệt thuộc tiến trình `pid` trên Windows và đặt thẳng về tọa độ `win_rect`
+    (không dùng CDP/Selenium). Hoạt động ngay cả khi profile cũ từng lưu vị trí ở Màn 2 hoặc maximized.
+    """
+    if os.name != "nt" or not pid or not win_rect:
+        return False
+    try:
+        target_pid = int(pid)
+    except (TypeError, ValueError):
+        return False
+    if target_pid <= 0 or not is_process_alive(target_pid):
+        return False
+
+    try:
+        from ctypes import wintypes
+
+        u32 = ctypes.WinDLL("user32", use_last_error=True)
+        WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+
+        u32.EnumWindows.argtypes = [WNDENUMPROC, wintypes.LPARAM]
+        u32.EnumWindows.restype = wintypes.BOOL
+        u32.IsWindowVisible.argtypes = [wintypes.HWND]
+        u32.IsWindowVisible.restype = wintypes.BOOL
+        u32.GetWindow.argtypes = [wintypes.HWND, wintypes.UINT]
+        u32.GetWindow.restype = wintypes.HWND
+        u32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+        u32.GetWindowThreadProcessId.restype = wintypes.DWORD
+        u32.GetClassNameW.argtypes = [wintypes.HWND, wintypes.LPWSTR, ctypes.c_int]
+        u32.GetClassNameW.restype = ctypes.c_int
+        u32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+        u32.GetWindowRect.restype = wintypes.BOOL
+        u32.IsZoomed.argtypes = [wintypes.HWND]
+        u32.IsZoomed.restype = wintypes.BOOL
+        u32.IsIconic.argtypes = [wintypes.HWND]
+        u32.IsIconic.restype = wintypes.BOOL
+        u32.ShowWindow.argtypes = [wintypes.HWND, ctypes.c_int]
+        u32.ShowWindow.restype = wintypes.BOOL
+        u32.SetWindowPos.argtypes = [
+            wintypes.HWND,
+            wintypes.HWND,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            ctypes.c_int,
+            wintypes.UINT,
+        ]
+        u32.SetWindowPos.restype = wintypes.BOOL
+        u32.SetForegroundWindow.argtypes = [wintypes.HWND]
+        u32.SetForegroundWindow.restype = wintypes.BOOL
+
+        GW_OWNER = 4
+        SW_SHOW = 5
+        SW_RESTORE = 9
+        SWP_NOZORDER = 0x0004
+        SWP_SHOWWINDOW = 0x0040
+
+        x = int(win_rect["x"])
+        y = int(win_rect["y"])
+        w = int(win_rect["width"])
+        h = int(win_rect["height"])
+
+        def _find_main_hwnd() -> Optional[int]:
+            candidates = []
+
+            def _cb(hwnd, _lparam):
+                if not u32.IsWindowVisible(hwnd):
+                    return True
+                if u32.GetWindow(hwnd, GW_OWNER):
+                    return True
+                win_pid = wintypes.DWORD(0)
+                u32.GetWindowThreadProcessId(hwnd, ctypes.byref(win_pid))
+                if win_pid.value != target_pid:
+                    return True
+                rc = wintypes.RECT()
+                if not u32.GetWindowRect(hwnd, ctypes.byref(rc)):
+                    return True
+                rw = rc.right - rc.left
+                rh = rc.bottom - rc.top
+                if rw < 200 or rh < 150:
+                    return True
+                cls_buf = ctypes.create_unicode_buffer(128)
+                u32.GetClassNameW(hwnd, cls_buf, 128)
+                cls_name = cls_buf.value or ""
+                is_chrome = 1 if cls_name.startswith("Chrome_WidgetWin") else 0
+                candidates.append(((is_chrome, rw * rh), int(hwnd)))
+                return True
+
+            u32.EnumWindows(WNDENUMPROC(_cb), 0)
+            if not candidates:
+                return None
+            candidates.sort(key=lambda item: item[0], reverse=True)
+            return candidates[0][1]
+
+        def _apply(hwnd: int) -> None:
+            if u32.IsZoomed(hwnd) or u32.IsIconic(hwnd):
+                u32.ShowWindow(hwnd, SW_RESTORE)
+            u32.SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW)
+            u32.ShowWindow(hwnd, SW_SHOW)
+            try:
+                u32.SetForegroundWindow(hwnd)
+            except Exception:
+                pass
+
+        deadline = time.time() + max(0.5, float(timeout))
+        found_hwnd = None
+        while time.time() < deadline:
+            if not is_process_alive(target_pid):
+                return False
+            found_hwnd = _find_main_hwnd()
+            if found_hwnd:
+                break
+            time.sleep(0.15)
+
+        if not found_hwnd:
+            return False
+
+        _apply(found_hwnd)
+
+        # Kiểm tra lại sau 0.35s phòng trường hợp Chrome vừa mở xong tự áp lại window_placement cũ
+        for _ in range(2):
+            time.sleep(0.35)
+            if not is_process_alive(target_pid):
+                break
+            rc = wintypes.RECT()
+            if u32.GetWindowRect(found_hwnd, ctypes.byref(rc)):
+                cur_w = int(rc.right) - int(rc.left)
+                cur_h = int(rc.bottom) - int(rc.top)
+                drifted = (
+                    abs(int(rc.left) - x) > 30
+                    or abs(int(rc.top) - y) > 30
+                    or abs(cur_w - w) > 50
+                    or abs(cur_h - h) > 50
+                    or bool(u32.IsZoomed(found_hwnd))
+                )
+                if drifted:
+                    _apply(found_hwnd)
+                else:
+                    break
+
+        logger.info(
+            f"👤 Đã đặt cửa sổ đăng nhập thủ công lên Màn hình 1: {w}x{h} @({x},{y})"
+        )
+        return True
+    except Exception as exc:
+        logger.debug(f"Không thể di chuyển cửa sổ PID {pid} về Màn hình 1: {exc}")
+        return False
+
+
 def start_profile_manual(
     profile_id: str,
     start_url: Optional[str] = None,
@@ -1465,12 +1686,36 @@ def start_profile_manual(
     """
     Mở profile ở CHẾ ĐỘ THƯỜNG (KHÔNG gắn CDP / KHÔNG Selenium / KHÔNG --shardx-automation),
     giống hệt thao tác bấm mở tay trên giao diện APTMBrowser để người dùng tự đăng nhập Gmail.
+    Cửa sổ trình duyệt LUÔN được đặt trên Màn hình 1 (màn hình chính).
     """
     global _aptm_native_skip_proxy_supported
     provider = get_browser_provider()
     effective_start_url = (start_url or "").strip() or "https://accounts.google.com/ServiceLogin?service=mail&passive=true&continue=https%3A%2F%2Fmail.google.com%2Fmail%2Fu%2F0%2F"
     proxy_note = " [KHÔNG FAKE PROXY]" if skip_proxy else ""
-    logger.info(f"👤 Mở profile chế độ THỦ CÔNG (không CDP): {profile_id} [{provider}]{proxy_note}")
+
+    manual_rect: Optional[Dict] = None
+    try:
+        from utils.screens import manual_login_monitor1_layout
+        manual_rect = manual_login_monitor1_layout().get("browser")
+    except Exception:
+        left, top, work_w, work_h = get_screen_work_area()
+        manual_rect = {
+            "x": int(left + 540 if work_w >= 1500 else left + 20),
+            "y": int(top + 20),
+            "width": int(max(900, work_w - 556) if work_w >= 1500 else max(640, work_w - 40)),
+            "height": int(max(640, work_h - 40)),
+            "workArea": {"x": int(left), "y": int(top), "width": int(work_w), "height": int(work_h)},
+        }
+
+    rect_note = (
+        f" [Màn 1: {manual_rect['width']}x{manual_rect['height']} @({manual_rect['x']},{manual_rect['y']})]"
+        if manual_rect
+        else ""
+    )
+    logger.info(f"👤 Mở profile chế độ THỦ CÔNG (không CDP): {profile_id} [{provider}]{proxy_note}{rect_note}")
+
+    if manual_rect:
+        _patch_profile_window_placement(profile_id, manual_rect, provider=provider)
 
     if provider == "aptmbrowser":
         if not is_aptmbrowser_api_ready(timeout=2.0):
@@ -1478,6 +1723,8 @@ def start_profile_manual(
                 raise ProfileStartError("APTMBrowser chưa sẵn sàng và không thể tự động khởi động.")
         encoded_id = urllib.parse.quote(str(profile_id), safe="")
         payload = {"cdp": False, "startUrl": effective_start_url, "skipProxy": bool(skip_proxy)}
+        if manual_rect:
+            payload["windowBounds"] = manual_rect
         endpoint = f"/api/profiles/{encoded_id}/start?skipProxy=true" if skip_proxy else f"/api/profiles/{encoded_id}/start"
 
         def _launch_manual_temp_clear() -> dict:
@@ -1492,6 +1739,8 @@ def start_profile_manual(
                 _shard_patch(f"/api/profiles/{encoded_id}", payload={"proxyId": None}, timeout=15)
             try:
                 with _start_profile_lock:
+                    if manual_rect:
+                        _patch_profile_window_placement(profile_id, manual_rect, provider="aptmbrowser")
                     time.sleep(0.2)
                 return _shard_post(endpoint, payload=payload, timeout=60)
             finally:
@@ -1514,6 +1763,8 @@ def start_profile_manual(
                     except Exception:
                         pass
                     time.sleep(1.5)
+                    if manual_rect:
+                        _patch_profile_window_placement(profile_id, manual_rect, provider="aptmbrowser")
                     data = _launch_manual_temp_clear() if (skip_proxy and _aptm_native_skip_proxy_supported is False) else _shard_post(endpoint, payload=payload, timeout=60)
 
                 if skip_proxy and isinstance(data, dict):
@@ -1537,6 +1788,8 @@ def start_profile_manual(
             _active_profile_providers[str(profile_id)] = "aptmbrowser"
             pid = data.get("pid") if isinstance(data, dict) else None
             logger.info(f"👤 APTMBrowser đã mở profile thủ công (không CDP){proxy_note}. PID: {pid}")
+            if pid and manual_rect:
+                move_process_window_to_rect(pid, manual_rect, timeout=8.0)
             return {
                 "profile_id": profile_id,
                 "provider": "aptmbrowser",
@@ -1544,6 +1797,7 @@ def start_profile_manual(
                 "start_url": effective_start_url,
                 "skip_proxy": bool(skip_proxy),
                 "manual": True,
+                "window_rect": manual_rect,
             }
         except requests.RequestException as e:
             raise ProfileStartError(f"Lỗi mở thủ công profile APTMBrowser {profile_id}: {e}")
@@ -1553,6 +1807,9 @@ def start_profile_manual(
         query_parts = []
         if skip_proxy:
             query_parts.append(f"addination_args={urllib.parse.quote('--no-proxy-server')}")
+        if manual_rect:
+            query_parts.append(f"win_pos={manual_rect['x']},{manual_rect['y']}")
+            query_parts.append(f"win_size={manual_rect['width']},{manual_rect['height']}")
         qs = f"?{'&'.join(query_parts)}" if query_parts else ""
         res = _api_get(f"/api/profiles/start/{profile_id}{qs}", timeout=30)
         if not res.get("success"):
@@ -1565,6 +1822,7 @@ def start_profile_manual(
             "start_url": effective_start_url,
             "skip_proxy": bool(skip_proxy),
             "manual": True,
+            "window_rect": manual_rect,
         }
     except requests.RequestException as e:
         raise ProfileStartError(f"Lỗi mở thủ công profile GemLogin {profile_id}: {e}")

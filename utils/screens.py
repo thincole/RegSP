@@ -165,6 +165,57 @@ def window_rect_for(monitor_index: int = 2, width: int = 1280, height: int = 900
     return {"x": int(pos_x), "y": int(pos_y), "width": int(width), "height": int(height)}
 
 
+def manual_login_monitor1_layout() -> dict:
+    """
+    Tính tọa độ cửa sổ trình duyệt và hộp thoại hỗ trợ cho chế độ đăng nhập thủ công (login tay),
+    LUÔN đặt gọn trên MÀN HÌNH 1 (màn hình chính).
+    - Nếu Màn 1 rộng (>= 1500px): hộp thoại ở góc trên-trái, trình duyệt nằm bên phải không bị che.
+    - Nếu Màn 1 hẹp hơn: trình duyệt căn giữa Màn 1, hộp thoại nằm góc trên-trái Màn 1.
+    """
+    px, py, pw, ph = primary_rect()
+    dlg_x = int(px + 16)
+    dlg_y = int(py + 36)
+
+    if pw >= 1500:
+        bx = int(px + 540)
+        by = int(py + 20)
+        bw = int(max(900, pw - 556))
+        bh = int(max(640, ph - 40))
+    else:
+        rect = window_rect_for(
+            1,
+            width=min(1280, max(900, pw - 40)),
+            height=min(900, max(640, ph - 40)),
+        )
+        bx = int(rect.get("x", px + 20))
+        by = int(rect.get("y", py + 20))
+        bw = int(rect.get("width", max(640, pw - 40)))
+        bh = int(rect.get("height", max(480, ph - 40)))
+
+    # Kẹp cứng trong đúng vùng làm việc của Màn hình 1
+    bw = min(bw, max(640, pw))
+    bh = min(bh, max(480, ph))
+    bx = max(px, min(bx, px + pw - bw))
+    by = max(py, min(by, py + ph - bh))
+
+    return {
+        "browser": {
+            "x": int(bx),
+            "y": int(by),
+            "width": int(bw),
+            "height": int(bh),
+            "workArea": {
+                "x": int(px),
+                "y": int(py),
+                "width": int(pw),
+                "height": int(ph),
+            },
+        },
+        "dialog": {"x": int(dlg_x), "y": int(dlg_y)},
+        "monitor": {"x": int(px), "y": int(py), "width": int(pw), "height": int(ph)},
+    }
+
+
 def chrome_window_args(monitor_index: int = 2, width: int = 1280, height: int = 900) -> List[str]:
     """Tham số dòng lệnh Chrome để mở thẳng trên màn chỉ định."""
     rect = window_rect_for(monitor_index, width, height)

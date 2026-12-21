@@ -3,11 +3,13 @@ Bước 3/4/5: Đăng nhập/Đăng ký Shopee bằng Facebook.
 Hỗ trợ nhiều vùng: Shopee.PH, Shopee MY, Shopee ID, Shopee VN.
 CHỈ chạy khi các bước trước đã thành công.
 """
+import os
 import time
 import random
 import re
 import json
 import html
+import threading
 import urllib.request
 import urllib.parse
 from typing import List, Optional, Tuple
@@ -428,6 +430,9 @@ def login_shopee_by_username(
                 pwd_inp.send_keys(Keys.RETURN)
             time.sleep(3.0)
             wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
+            if _accept_shopee_consent_modal_if_present(driver):
+                wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
+                time.sleep(1.5)
 
             state = _login_page_state(driver)
 
@@ -803,6 +808,204 @@ def _read_piece_translate_x(driver) -> float:
         return 0.0
 
 
+def _accept_shopee_consent_modal_if_present(driver: WebDriver, delay: float = 2.0) -> bool:
+    """
+    Tự động bấm 'Accept' / 'Agree' / 'ยอมรับ' trên hộp thoại điều khoản / Marketing sau khi đăng nhập
+    hoặc giải captcha trên Shopee (đặc biệt Shopee Thái Lan):
+      - 'Marketing and communications from Shopee' ('การตลาดและการสื่อสารจาก Shopee') -> bấm 'Accept' / 'ยอมรับ'
+      - 'Review Shopee Account Policies' ('นโยบายบัญชี Shopee') -> bấm 'Agree' / 'Accept' / 'ยอมรับ'
+    Hoạt động ổn định cả trên cửa sổ chia nhỏ (951x511) khi nút Accept bị khuất dưới đáy viewport,
+    không phụ thuộc is_displayed() của Selenium và tuyệt đối không bấm 'Decline' / 'Cancel' / 'ปฏิเสธ'.
+    """
+    js_click_consent = r"""
+        const marketingKeys = [
+            'marketing and communications from shopee',
+            'marketing and communication activities',
+            'withdraw your consent at any time',
+            'marketing and communications page',
+            'การตลาดและการสื่อสารจาก shopee',
+            'กิจกรรมการตลาดและการสื่อสาร',
+            'หน้าการตลาดและการสื่อสาร',
+            'ถอนความยินยอม'
+        ];
+        const policyKeys = [
+            'review shopee account policies',
+            'tinjau kebijakan akun shopee',
+            'นโยบายบัญชี shopee'
+        ];
+        const acceptExact = new Set([
+            'accept', 'accept all', 'agree', 'i agree',
+            'ยอมรับ', 'ยินยอม', 'ตกลง', 'setuju', 'đồng ý', 'chấp nhận'
+        ]);
+        const rejectWords = ['decline', 'cancel', 'reject', 'disagree', 'ปฏิเสธ', 'ยกเลิก', 'hủy', 'từ chối'];
+
+        const collectDocs = () => {
+            const docs = [document];
+            for (const f of document.querySelectorAll('iframe')) {
+                try {
+                    const d = f.contentDocument || (f.contentWindow && f.contentWindow.document);
+                    if (d && d.body) docs.push(d);
+                } catch (e) {}
+            }
+            return docs;
+        };
+
+        const norm = (s) => String(s || '').replace(/\s+/g, ' ').trim();
+
+        for (const doc of collectDocs()) {
+            const bodyLow = ((doc.body && doc.body.innerText) ? doc.body.innerText : '').toLowerCase();
+            let modalKind = '';
+            if (marketingKeys.some(k => bodyLow.includes(k))) {
+                modalKind = 'Marketing & Communications';
+            } else if (policyKeys.some(k => bodyLow.includes(k))) {
+                modalKind = 'Account Policies';
+            } else {
+                continue;
+            }
+
+            // Quét mọi button / [role="button"] / a (kể cả khi bị cắt khỏi đáy viewport 511px)
+            const allNodes = [];
+            const walk = (root) => {
+                if (!root || !root.querySelectorAll) return;
+                for (const el of root.querySelectorAll('button, [role="button"], a')) {
+                    allNodes.push(el);
+                }
+                for (const el of root.querySelectorAll('*')) {
+                    if (el.shadowRoot) walk(el.shadowRoot);
+                }
+            };
+            walk(doc);
+
+            for (const el of allNodes) {
+                try {
+                    const st = doc.defaultView ? doc.defaultView.getComputedStyle(el) : getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') continue;
+                    if (el.disabled || el.hasAttribute('disabled')) continue;
+                    if ((el.getAttribute('aria-disabled') || '').trim().toLowerCase() === 'true') continue;
+                    let hiddenParent = false;
+                    let p = el.parentElement;
+                    while (p && p !== doc.body) {
+                        const pst = doc.defaultView ? doc.defaultView.getComputedStyle(p) : getComputedStyle(p);
+                        if (pst.display === 'none' || pst.visibility === 'hidden') {
+                            hiddenParent = true;
+                            break;
+                        }
+                        p = p.parentElement;
+                    }
+                    if (hiddenParent) continue;
+
+                    const txt = norm(el.innerText || el.textContent || '');
+                    const txtLow = txt.toLowerCase();
+                    if (!txtLow || txtLow.length > 30) continue;
+                    if (rejectWords.some(rw => txtLow.includes(rw))) continue;
+                    if (!acceptExact.has(txtLow)) continue;
+
+                    // Nếu modal đang cao quá viewport 951x511 làm nút bị cắt ở đáy -> kéo gọn vào khung nhìn
+                    try {
+                        let box = el.parentElement;
+                        for (let depth = 0; depth < 8 && box && box !== doc.body; depth++) {
+                            const bst = doc.defaultView ? doc.defaultView.getComputedStyle(box) : getComputedStyle(box);
+                            const r = box.getBoundingClientRect();
+                            if ((bst.position === 'fixed' || bst.position === 'absolute') && r.height > (doc.defaultView.innerHeight - 20)) {
+                                box.style.maxHeight = '95vh';
+                                box.style.overflowY = 'auto';
+                                box.scrollTop = box.scrollHeight;
+                                break;
+                            }
+                            box = box.parentElement;
+                        }
+                        el.scrollIntoView({block: 'center', inline: 'center'});
+                    } catch (e) {}
+
+                    try { el.focus(); } catch (e) {}
+                    try { el.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true})); } catch (e) {}
+                    try { el.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true})); } catch (e) {}
+                    try { el.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true})); } catch (e) {}
+                    try { el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true})); } catch (e) {}
+                    el.click();
+                    return {clicked: true, label: txt, kind: modalKind};
+                } catch (e) {}
+            }
+        }
+        return null;
+    """
+    try:
+        res = driver.execute_script(js_click_consent)
+        if isinstance(res, dict) and res.get("clicked"):
+            lbl = res.get("label") or "Accept"
+            kind = res.get("kind") or "Consent"
+            logger.info(f"✅ Đã bấm '{lbl}' trên hộp thoại Shopee ({kind})!")
+            if delay > 0:
+                time.sleep(delay)
+            return True
+    except Exception:
+        pass
+
+    # Fallback Selenium thuần (phòng môi trường mock / driver không chạy JS DOM)
+    marketing_keys = (
+        "marketing and communications from shopee",
+        "marketing and communication activities",
+        "withdraw your consent at any time",
+        "marketing and communications page",
+        "การตลาดและการสื่อสารจาก shopee",
+        "กิจกรรมการตลาดและการสื่อสาร",
+        "หน้าการตลาดและการสื่อสาร",
+        "ถอนความยินยอม",
+    )
+    policy_keys = (
+        "review shopee account policies",
+        "tinjau kebijakan akun shopee",
+        "นโยบายบัญชี shopee",
+    )
+    accept_exact = {
+        "accept", "accept all", "agree", "i agree",
+        "ยอมรับ", "ยินยอม", "ตกลง", "setuju", "đồng ý", "chấp nhận",
+    }
+    reject_words = ("decline", "cancel", "reject", "disagree", "ปฏิเสธ", "ยกเลิก", "hủy", "từ chối")
+    try:
+        body_low = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").lower()
+    except Exception:
+        return False
+    if any(k in body_low for k in marketing_keys):
+        modal_kind = "Marketing & Communications"
+    elif any(k in body_low for k in policy_keys):
+        modal_kind = "Account Policies"
+    else:
+        return False
+
+    with zero_implicit_wait(driver):
+        try:
+            candidates = driver.find_elements(By.CSS_SELECTOR, "button, [role='button'], a")
+        except Exception:
+            candidates = []
+        for el in candidates:
+            try:
+                if el.get_attribute("disabled") is not None:
+                    continue
+                if (el.get_attribute("aria-disabled") or "").strip().lower() == "true":
+                    continue
+                txt = (el.text or el.get_attribute("textContent") or "").strip()
+                txt_low = " ".join(txt.lower().split())
+                if not txt_low or len(txt_low) > 30:
+                    continue
+                if any(rw in txt_low for rw in reject_words):
+                    continue
+                if txt_low in accept_exact:
+                    try:
+                        driver.execute_script("arguments[0].scrollIntoView({block: 'center', inline: 'center'});", el)
+                    except Exception:
+                        pass
+                    if not safe_click(el, delay=delay):
+                        driver.execute_script("arguments[0].click();", el)
+                        if delay > 0:
+                            time.sleep(delay)
+                    logger.info(f"✅ Đã bấm '{txt}' trên hộp thoại Shopee ({modal_kind})!")
+                    return True
+            except Exception:
+                continue
+    return False
+
+
 def _wait_for_captcha(
     driver: WebDriver,
     timeout: int = None,
@@ -959,6 +1162,7 @@ def _wait_for_captcha(
     try:
         captcha_found, matched_reason, is_hard_block = _is_captcha_present()
         if not captcha_found:
+            _accept_shopee_consent_modal_if_present(driver)
             return True
         if is_hard_block:
             is_shopee_white_captcha(driver, notify=True)
@@ -979,6 +1183,7 @@ def _wait_for_captcha(
 
         # 1) Thử giải tự động bằng solver tại máy
         if _try_auto_solve_captcha(driver, _is_captcha_present, tag="shopee"):
+            _accept_shopee_consent_modal_if_present(driver)
             return True
         if not bool(getattr(config, "CAPTCHA_FALLBACK_MANUAL", True)):
             logger.error("❌ Không giải được captcha tự động và chế độ giải tay đang tắt.")
@@ -1056,11 +1261,17 @@ def _wait_for_captcha(
                 except Exception as exc:
                     logger.debug(f"Lỗi ghi đáp án giải tay: {exc}")
                 time.sleep(1)
+                if not _accept_shopee_consent_modal_if_present(driver):
+                    if "buyer/login" in (driver.current_url or "").lower():
+                        time.sleep(1.2)
+                        _accept_shopee_consent_modal_if_present(driver)
                 return True
             if still_hard_block:
                 is_shopee_white_captcha(driver, notify=True)
                 logger.warning(f"⚠️ Shopee chuyển sang màn hình chặn ({reason}) -> Dừng chờ captcha.")
                 return False
+            if _accept_shopee_consent_modal_if_present(driver):
+                continue
 
             elapsed = int(time.time() - start_time)
             manual_wait = int(getattr(config, "CAPTCHA_MANUAL_WAIT_SECONDS", 30) or 30)
@@ -1780,9 +1991,12 @@ def _click_google_login_button(driver: WebDriver, region_name: str = "Shopee.PH"
 
 def _complete_shopee_social_signup_if_prompted(driver: WebDriver) -> None:
     """
-    Sau khi Google OAuth đóng popup, một số tài khoản mới trên Shopee hiện màn hình xác nhận
-    tạo tài khoản (Create Account / Sign Up / Continue - KHÔNG phải xác minh SĐT).
+    Sau khi Google OAuth đóng popup, một số tài khoản mới trên Shopee hiện hộp thoại xác nhận
+    Marketing/Policies ('Accept' / 'Agree' / 'ยอมรับ') hoặc màn hình xác nhận tạo tài khoản
+    (Create Account / Sign Up / Continue - KHÔNG phải xác minh SĐT).
     """
+    if _accept_shopee_consent_modal_if_present(driver):
+        time.sleep(1.0)
     driver.implicitly_wait(0)
     try:
         if _is_shopee_phone_verification(driver):
@@ -2194,6 +2408,7 @@ def _extract_shopee_confirm_link(body_html: str) -> str:
         "here", "click here", "confirm", "verify", "confirm now", "verify now",
         "di sini", "sini", "klik di sini", "konfirmasi", "sahkan",
         "tại đây", "đây", "bấm vào đây", "xác nhận",
+        "ที่นี่", "คลิกที่นี่", "ยืนยัน", "ตกลง",
     }
     anchor_re = re.compile(
         r'<a\b[^>]*href=["\'](https?://[^"\']+)["\'][^>]*>(.*?)</a>',
@@ -2267,6 +2482,18 @@ def _get_existing_tempmail_ids(tempmail_address: str) -> set:
                         seen.add(f"fvia:{msg.get('id')}")
         except Exception:
             pass
+
+    # 3. Snapshot hộp thư chung (admin@nguyenmaucole.io.vn) TRƯỚC khi bấm gửi OTP/link
+    # để KHÔNG bị bỏ sót thư đến nhanh (1-2s) khi _fetch_shopee_email_otp/_link chạy sau đó.
+    if bool(getattr(config, "SHARED_MAILBOX_ENABLED", True)):
+        shared_box = str(getattr(config, "SHARED_MAILBOX", "admin@nguyenmaucole.io.vn") or "").strip()
+        if shared_box:
+            try:
+                from modules import shared_mailbox
+                for sid in shared_mailbox.snapshot_ids((shared_box,)):
+                    seen.add(f"shared:{sid}")
+            except Exception:
+                pass
 
     return seen
 
@@ -2380,8 +2607,21 @@ def _check_nmc_for_shopee_otp(
                     continue
                 subj = (m.get("subject") or "").lower()
                 sender = (m.get("sender") or "").lower()
-                if any(k in subj for k in ("shopee", "verification", "kode", "mã xác minh", "xác minh", "otp")) or "shopee" in sender:
-                    body_html = m.get("body_html") or ""
+                body_html = m.get("body_html") or m.get("body") or m.get("body_text") or ""
+                body_low = body_html.lower()
+                is_shopee_mail = (
+                    "shopee" in subj
+                    or "shopee" in sender
+                    or "shopee" in body_low
+                    or any(
+                        k in subj
+                        for k in (
+                            "verification", "kode", "mã xác minh", "xác minh", "otp",
+                            "การย", "ยืนยัน", "รหัส",
+                        )
+                    )
+                )
+                if is_shopee_mail:
                     owner_match = _nmc_sender_matches_expected(sender, body_html, expected_account_emails, subject=subj)
                     if owner_match is False and not effective_allow_foreign:
                         if prefix != "admin":
@@ -2390,8 +2630,8 @@ def _check_nmc_for_shopee_otp(
                     text = _html_to_plain_for_otp(body_html)
                     codes = re.findall(r"(?<!#)\b(\d{6})\b", text)
                     if not codes:
-                        # Mã có thể bị tách từng ô: "5 8 3 4 8 2" -> ghép lại
-                        for mt in re.finditer(r"\b(\d(?:[ \t\-.]{0,2}\d){5})\b", text):
+                        # Mã có thể bị tách từng ô: "5 8 3 4 8 2" -> ghép lại (chỉ nhận dấu cách/tab giữa TỪNG chữ số, tránh khớp ngày '20-12-2026')
+                        for mt in re.finditer(r"(?<!\d)(\d(?:[ \t]{1,2}\d){5})(?!\d)", text):
                             joined = re.sub(r"\D", "", mt.group(1))
                             if len(joined) == 6:
                                 codes = [joined]
@@ -2439,7 +2679,7 @@ def _check_fvia_for_shopee_otp(prefix: str, fvia_dom: str, seen_ids: set) -> Tup
                     continue
                 subj = str(msg.get("subject") or "").lower()
                 sender = str(msg.get("from") or msg.get("sender") or "").lower()
-                if any(k in subj for k in ("shopee", "verification", "kode", "code", "mã xác minh", "xác minh", "otp")) or "shopee" in sender:
+                if any(k in subj for k in ("shopee", "verification", "kode", "code", "mã xác minh", "xác minh", "otp", "การย", "ยืนยัน", "รหัส")) or "shopee" in sender:
                     body_resp = requests.get(
                         "https://fviainboxes.com/message",
                         params={"username": prefix, "domain": fvia_dom, "id": msg_id},
@@ -2619,7 +2859,7 @@ def _fetch_shopee_email_otp(
                 queries=("in:inbox", "from:shopee", "in:anywhere from:shopee"),
                 timeout=min(45, timeout),
                 require_subject=("otp", "verification code", "mã xác minh", "code",
-                                "verification", "email verification"),
+                                "verification", "email verification", "การย", "ยืนยัน", "รหัส"),
                 want="code",
                 sender_keywords=("shopee",),
             )
@@ -2634,14 +2874,21 @@ def _fetch_shopee_email_otp(
     fwd_enabled = _row_fwd_enabled(driver)
     shared_box_enabled = bool(getattr(config, "SHARED_MAILBOX_ENABLED", True))
     shared_box = str(getattr(config, "SHARED_MAILBOX", "admin@nguyenmaucole.io.vn") or "").strip()
-    shared_candidates = [e for e in (expected_account_emails or []) if e and "@" in e]
+    shared_candidates = []
+    for _cand in list(expected_account_emails or []) + ([addr] if addr and prefix != "admin" else []):
+        _cl = (_cand or "").strip().lower()
+        if _cl and "@" in _cl and _cl not in shared_candidates:
+            shared_candidates.append(_cl)
+    # Dùng lại snapshot shared: đã chụp TRƯỚC khi bấm gửi OTP; KHÔNG chụp lại lúc này kẻo bỏ lỡ thư đến sớm (1-2s).
     shared_seen: set = set()
-    if shared_box_enabled and shared_box:
-        try:
-            from modules import shared_mailbox
-            shared_seen = shared_mailbox.snapshot_ids((shared_box,))
-        except Exception:
-            shared_seen = set()
+    for _sid in (seen_ids or set()):
+        if isinstance(_sid, str) and _sid.startswith("shared:"):
+            try:
+                shared_seen.add(int(_sid.split(":", 1)[1]))
+            except ValueError:
+                pass
+        elif isinstance(_sid, int):
+            shared_seen.add(_sid)
 
     start_time = time.time()
     fvia_blocked = False
@@ -2681,7 +2928,7 @@ def _fetch_shopee_email_otp(
                         queries=("in:inbox", "from:shopee", "in:anywhere from:shopee"),
                         timeout=min(30, max(12, int(timeout - (time.time() - start_time)))),
                         require_subject=("otp", "verification code", "mã xác minh", "code",
-                                    "verification", "email verification"),
+                                    "verification", "email verification", "การย", "ยืนยัน", "รหัส"),
                         want="code",
                         sender_keywords=("shopee",),
                     )
@@ -2909,12 +3156,21 @@ def _check_nmc_for_shopee_link(
                     continue
                 subj = (m.get("subject") or "").lower()
                 sender = (m.get("sender") or "").lower()
+                body_html = m.get("body_html") or m.get("body") or m.get("body_text") or ""
+                body_low = body_html.lower()
                 if (
                     "shopee" in subj
                     or "shopee" in sender
-                    or any(k in subj for k in ("verification", "password", "verifikasi", "xác minh", "xác nhận", "mật khẩu"))
+                    or "shopee" in body_low
+                    or "shp.ee" in body_low
+                    or any(
+                        k in subj
+                        for k in (
+                            "verification", "password", "verifikasi", "xác minh", "xác nhận", "mật khẩu",
+                            "การย", "ยืนยัน", "ต้องการ", "รหัสผ่าน",
+                        )
+                    )
                 ):
-                    body_html = m.get("body_html") or ""
                     owner_match = _nmc_sender_matches_expected(sender, body_html, expected_account_emails, subject=subj)
                     if owner_match is False and not effective_allow_foreign:
                         if prefix != "admin":
@@ -2963,7 +3219,7 @@ def _check_fvia_for_shopee_link(prefix: str, fvia_dom: str, seen_ids: set) -> Tu
                 if (
                     "shopee" in subj
                     or "shopee" in sender
-                    or any(k in subj for k in ("verification", "password", "verifikasi", "xác minh", "xác nhận", "mật khẩu"))
+                    or any(k in subj for k in ("verification", "password", "verifikasi", "xác minh", "xác nhận", "mật khẩu", "การย", "ยืนยัน", "ต้องการ", "รหัสผ่าน"))
                 ):
                     body_resp = requests.get(
                         "https://fviainboxes.com/message",
@@ -3034,6 +3290,7 @@ def _fetch_shopee_email_link(
                 require_subject=(
                     "verification required", "add password", "verify", "confirm", "email link",
                     "xác minh", "xác nhận", "mật khẩu", "đặt mật khẩu",
+                    "การย", "ยืนยัน", "ต้องการ", "รหัสผ่าน",
                 ),
                 want="link",
                 sender_keywords=("shopee",),
@@ -3050,14 +3307,20 @@ def _fetch_shopee_email_link(
 
     shared_box_enabled = bool(getattr(config, "SHARED_MAILBOX_ENABLED", True))
     shared_box = str(getattr(config, "SHARED_MAILBOX", "admin@nguyenmaucole.io.vn") or "").strip()
-    shared_candidates = [e for e in (expected_account_emails or []) if e and "@" in e]
+    shared_candidates = []
+    for _cand in list(expected_account_emails or []) + ([addr] if addr and prefix != "admin" else []):
+        _cl = (_cand or "").strip().lower()
+        if _cl and "@" in _cl and _cl not in shared_candidates:
+            shared_candidates.append(_cl)
     shared_seen: set = set()
-    if shared_box_enabled and shared_box:
-        try:
-            from modules import shared_mailbox
-            shared_seen = shared_mailbox.snapshot_ids((shared_box,))
-        except Exception:
-            shared_seen = set()
+    for _sid in (seen_ids or set()):
+        if isinstance(_sid, str) and _sid.startswith("shared:"):
+            try:
+                shared_seen.add(int(_sid.split(":", 1)[1]))
+            except ValueError:
+                pass
+        elif isinstance(_sid, int):
+            shared_seen.add(_sid)
 
     logger.info(f"Đang chờ link xác nhận Shopee gửi về {addr} (tối đa {timeout}s)...")
     start_time = time.time()
@@ -3088,6 +3351,7 @@ def _fetch_shopee_email_link(
                     require_subject=(
                     "verification required", "add password", "verify", "confirm", "email link",
                     "xác minh", "xác nhận", "mật khẩu", "đặt mật khẩu",
+                    "การย", "ยืนยัน", "ต้องการ", "รหัสผ่าน",
                 ),
                     want="link",
                     sender_keywords=("shopee",),
@@ -3855,6 +4119,320 @@ def _link_shopee_promotion_platform(driver: WebDriver, region_name: str) -> bool
     return True
 
 
+_YOUTUBE_TH_POOL_LOCK = threading.Lock()
+_YOUTUBE_TH_POOL: List[str] = []
+_YOUTUBE_TH_CACHE_MTIME: float = -1.0
+_YOUTUBE_TH_FALLBACK_CHANNELS = (
+    "https://www.youtube.com/@ct168shop5",
+    "https://www.youtube.com/@readyreview",
+    "https://www.youtube.com/@Taluyriwiwsinkha",
+    "https://www.youtube.com/@coolcamp2097",
+    "https://www.youtube.com/@salome_paii_yah",
+    "https://www.youtube.com/@Chalothonjoy",
+    "https://www.youtube.com/@sujiraati",
+    "https://www.youtube.com/@payya.khongdeeboktor",
+    "https://www.youtube.com/@NongMaiPaiya",
+    "https://www.youtube.com/@Paiya555",
+    "https://www.youtube.com/@TheerachaiSaejong",
+    "https://www.youtube.com/@PigHappyTime",
+    "https://www.youtube.com/@hvgroupchannel",
+    "https://www.youtube.com/@jibreview",
+    "https://www.youtube.com/@BeautyMouthsy",
+)
+
+
+def _load_real_thai_youtube_channels() -> List[str]:
+    """Đọc danh sách kênh YouTube Thái Lan thật từ data/youtube_th_channels.txt (fallback danh sách có sẵn)."""
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    candidates = [
+        os.path.join(base_dir, "data", "youtube_th_channels.txt"),
+        os.path.join(getattr(config, "APP_DIR", base_dir), "data", "youtube_th_channels.txt"),
+    ]
+    for path in candidates:
+        if path and os.path.isfile(path):
+            try:
+                urls: List[str] = []
+                seen_low = set()
+                with open(path, "r", encoding="utf-8") as f:
+                    for raw_line in f:
+                        line = raw_line.strip()
+                        if not line or line.startswith("#"):
+                            continue
+                        if "youtube.com/" not in line.lower():
+                            continue
+                        key = line.lower()
+                        if key not in seen_low:
+                            seen_low.add(key)
+                            urls.append(line)
+                if urls:
+                    return urls
+            except Exception as exc:
+                logger.debug(f"Không đọc được danh sách kênh YouTube TH tại {path}: {exc}")
+    return list(_YOUTUBE_TH_FALLBACK_CHANNELS)
+
+
+def _generate_random_youtube_url() -> str:
+    """
+    Lấy ngẫu nhiên 1 link kênh YouTube Thái Lan THẬT từ data/youtube_th_channels.txt
+    theo cơ chế xáo bài xoay vòng (không trùng lặp cho tới khi dùng hết 200 kênh).
+    """
+    global _YOUTUBE_TH_POOL, _YOUTUBE_TH_CACHE_MTIME
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    txt_path = os.path.join(base_dir, "data", "youtube_th_channels.txt")
+    try:
+        cur_mtime = os.path.getmtime(txt_path) if os.path.isfile(txt_path) else 0.0
+    except OSError:
+        cur_mtime = 0.0
+
+    with _YOUTUBE_TH_POOL_LOCK:
+        if not _YOUTUBE_TH_POOL or cur_mtime != _YOUTUBE_TH_CACHE_MTIME:
+            channels = _load_real_thai_youtube_channels()
+            random.shuffle(channels)
+            _YOUTUBE_TH_POOL = channels
+            _YOUTUBE_TH_CACHE_MTIME = cur_mtime
+        return _YOUTUBE_TH_POOL.pop()
+
+
+def _is_youtube_platform_linked(driver: WebDriver) -> bool:
+    """Kiểm tra xem nền tảng Youtube (hoặc tài khoản MXH) đã được liên kết trên trang Affiliate auth?step=1 chưa."""
+    try:
+        return bool(
+            driver.execute_script(
+                """
+                const accounts = document.querySelector('.social-media-accounts');
+                if (accounts) {
+                    const items = accounts.querySelectorAll('.social-media-accounts-item, [type*="youtube"]');
+                    for (const it of items) {
+                        const st = getComputedStyle(it);
+                        if (st.display !== 'none' && st.visibility !== 'hidden') return true;
+                    }
+                    const tip = accounts.querySelector('.social-media-accounts-success-tip');
+                    if (tip && (tip.innerText || '').trim().length > 0) return true;
+                    const txt = (accounts.innerText || '').toLowerCase();
+                    if (txt.includes('youtube.com/')) return true;
+                }
+                const bodyTxt = (document.body ? document.body.innerText : '').toLowerCase();
+                if (bodyTxt.includes('youtube.com/@') || bodyTxt.includes('youtube.com/channel/') || bodyTxt.includes('youtube.com/c/')) {
+                    const modalOpen = Array.from(document.querySelectorAll('.ant-modal-content, [role="dialog"]')).some(m => {
+                        const st = getComputedStyle(m);
+                        return st.display !== 'none' && st.visibility !== 'hidden' && m.offsetParent !== null;
+                    });
+                    if (!modalOpen) return true;
+                }
+                return false;
+                """
+            )
+        )
+    except Exception:
+        return False
+
+
+def _link_youtube_promotion_platform(driver: WebDriver, region_name: str, youtube_url: str = "") -> bool:
+    """
+    Liên kết nền tảng 'Youtube' (+ Add) trên trang đăng ký Affiliate (dùng cho Shopee TH):
+      1. Bấm '+ Add' trên thẻ Youtube.
+      2. Trong hộp thoại 'Add Youtube', điền 1 link YouTube hợp lệ (mặc định tạo ngẫu nhiên).
+      3. Bấm nút 'Confirm' và chờ liên kết thành công.
+    """
+    if _is_youtube_platform_linked(driver):
+        logger.info(f"✅ {region_name}: Nền tảng Youtube đã được liên kết sẵn trong Promotion Platform!")
+        return True
+
+    yt_url = (youtube_url or "").strip() or _generate_random_youtube_url()
+    logger.info(f"Đang tìm nút '+ Add' ở mục Youtube ({region_name})...")
+
+    yt_add_selectors = [
+        (
+            By.XPATH,
+            "//div[contains(@class, 'social-media-platforms-item-wrapper')]"
+            "[.//*[contains(@type, 'youtube')] or .//*[contains(@class, 'social-media-platforms-name') and (contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'youtube') or contains(., 'ยูทูบ'))]]"
+            "//*[contains(@class, 'social-media-platforms-add-text') or contains(@class, 'social-media-platforms-add')]",
+        ),
+        (
+            By.XPATH,
+            "//div[contains(@class, 'social-media-platforms-item-container')]"
+            "[.//*[contains(@type, 'youtube')] or .//*[contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'youtube') or contains(., 'ยูทูบ')]]"
+            "//*[contains(@class, 'social-media-platforms-add-text') or contains(@class, 'social-media-platforms-add') or normalize-space()='Add' or normalize-space()='+ Add' or normalize-space()='เพิ่ม' or normalize-space()='+ เพิ่ม']",
+        ),
+    ]
+
+    clicked = False
+    for by, value in yt_add_selectors:
+        try:
+            btn = wait_for_element(driver, by, value, timeout=5, condition="clickable")
+            if btn:
+                logger.info(f"Tìm thấy nút + Add Youtube: '{btn.text.strip()}'")
+                try:
+                    driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
+                    time.sleep(0.3)
+                except Exception:
+                    pass
+                if not safe_click(btn, delay=1.5):
+                    driver.execute_script("arguments[0].click();", btn)
+                    time.sleep(1.5)
+                clicked = True
+                break
+        except Exception:
+            continue
+
+    if not clicked:
+        try:
+            js_res = driver.execute_script(
+                """
+                const isVis = (el) => {
+                    if (!el) return false;
+                    const st = getComputedStyle(el);
+                    if (st.display === 'none' || st.visibility === 'hidden' || st.opacity === '0') return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                };
+                const containers = Array.from(document.querySelectorAll('.social-media-platforms-item-container, .social-media-platforms-item-wrapper'));
+                let card = containers.find(c => {
+                    if (!isVis(c)) return false;
+                    if (c.querySelector('[type*="youtube"]')) return true;
+                    const nm = c.querySelector('.social-media-platforms-name');
+                    const txt = (nm ? nm.textContent : c.innerText || '').trim().toLowerCase();
+                    return txt.includes('youtube') || txt.includes('ยูทูบ');
+                });
+                if (!card) {
+                    const allDivs = Array.from(document.querySelectorAll('div')).filter(isVis);
+                    card = allDivs.find(d => {
+                        const t = (d.innerText || '').trim().toLowerCase();
+                        return t.length > 0 && t.length <= 40
+                            && (t.includes('youtube') || t.includes('ยูทูบ'))
+                            && (t.includes('add') || t.includes('เพิ่ม'))
+                            && !t.includes('tiktok') && !t.includes('instagram') && !t.includes('facebook');
+                    });
+                }
+                if (!card) return 'NO_YOUTUBE_CARD';
+                const addBtn = card.querySelector('.social-media-platforms-add-text, .social-media-platforms-add, button, a') || card;
+                addBtn.scrollIntoView({block: 'center'});
+                addBtn.click();
+                return 'CLICKED';
+                """
+            )
+            if js_res == "CLICKED":
+                logger.info("✅ Đã click nút + Add Youtube (JS fallback)")
+                clicked = True
+                time.sleep(1.5)
+        except Exception as e:
+            logger.debug(f"Lỗi JS fallback khi click + Add Youtube: {e}")
+
+    if not clicked:
+        logger.error(f"❌ Không tìm thấy nút '+ Add' Youtube trên {region_name}")
+        return False
+
+    # Điền link YouTube THẬT vào hộp thoại 'Add Youtube' và bấm 'Confirm'
+    # Nếu Shopee từ chối 1 link (VD đã có người dùng trước) và hộp thoại vẫn mở -> tự thử link thật khác (tối đa 3 lần)
+    url_input_selectors = [
+        (By.CSS_SELECTOR, ".ant-modal input.ant-input"),
+        (By.CSS_SELECTOR, ".ant-modal input[type='text']"),
+        (By.CSS_SELECTOR, ".ant-modal input:not([type='hidden']):not([type='checkbox']):not([type='radio'])"),
+        (By.CSS_SELECTOR, ".ant-modal textarea.ant-input"),
+        (By.XPATH, "//div[contains(@class, 'ant-modal') or @role='dialog']//input[not(@type='hidden')]"),
+        (By.XPATH, "//div[contains(@class, 'ant-modal') or @role='dialog']//textarea"),
+        (By.CSS_SELECTOR, "[class*='modal'] input:not([type='hidden']):not([type='checkbox']):not([type='radio'])"),
+    ]
+    confirm_selectors = [
+        (By.CSS_SELECTOR, ".ant-modal button.ant-btn-primary"),
+        (
+            By.XPATH,
+            "//div[contains(@class, 'ant-modal') or @role='dialog']//button["
+            "contains(., 'Confirm') or contains(., 'ยืนยัน') or contains(., 'ตกลง') or contains(., 'Xác nhận') or normalize-space()='OK']",
+        ),
+        (By.XPATH, "//button[normalize-space()='Confirm' or normalize-space()='ยืนยัน']"),
+    ]
+
+    max_url_tries = 1 if (youtube_url or "").strip() else 3
+    for url_try in range(max_url_tries):
+        if url_try > 0:
+            yt_url = _generate_random_youtube_url()
+            logger.warning(f"🔄 Thử link YouTube Thái Lan thật khác (lần {url_try + 1}/{max_url_tries}): {yt_url}")
+
+        logger.info(f"Điền link Youtube vào hộp thoại Add Youtube: {yt_url}")
+        url_filled = False
+        for by, value in url_input_selectors:
+            try:
+                inp = wait_for_element(driver, by, value, timeout=4, condition="visible")
+                if not inp:
+                    continue
+                safe_click(inp, delay=0.2)
+                try:
+                    inp.send_keys(Keys.CONTROL, "a")
+                    inp.send_keys(Keys.BACKSPACE)
+                except Exception:
+                    pass
+                safe_send_keys(inp, yt_url, delay=0.4)
+                cur_val = (inp.get_attribute("value") or "").strip()
+                if cur_val != yt_url:
+                    _set_react_input_value(driver, inp, yt_url)
+                    cur_val = (inp.get_attribute("value") or "").strip()
+                if cur_val == yt_url:
+                    logger.info(f"✅ Đã điền link Youtube: {yt_url}")
+                    url_filled = True
+                    break
+            except Exception:
+                continue
+
+        if not url_filled:
+            logger.error(f"❌ Không tìm thấy/không điền được ô nhập URL trong hộp thoại Add Youtube ({region_name})")
+            return False
+
+        time.sleep(0.6)
+
+        confirm_clicked = False
+        for by, value in confirm_selectors:
+            try:
+                btn = wait_for_element(driver, by, value, timeout=5, condition="clickable")
+                if btn:
+                    try:
+                        driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
+                        time.sleep(0.2)
+                    except Exception:
+                        pass
+                    if not safe_click(btn, delay=1.5):
+                        driver.execute_script("arguments[0].click();", btn)
+                        time.sleep(1.5)
+                    logger.info(f"✅ Đã bấm '{(btn.text or 'Confirm').strip()}' trong hộp thoại Add Youtube")
+                    confirm_clicked = True
+                    break
+            except Exception:
+                continue
+
+        if not confirm_clicked:
+            logger.error(f"❌ Không tìm thấy nút 'Confirm' trong hộp thoại Add Youtube ({region_name})")
+            return False
+
+        # Chờ hộp thoại đóng & xác nhận nền tảng Youtube đã được liên kết (tối đa 5s mỗi lượt thử)
+        for _ in range(10):
+            if _is_youtube_platform_linked(driver):
+                logger.info(f"✅ Đã liên kết nền tảng Youtube ({yt_url}) thành công ({region_name})!")
+                time.sleep(0.8)
+                return True
+            modal_still_open = False
+            try:
+                modal_still_open = bool(
+                    driver.execute_script(
+                        """
+                        return Array.from(document.querySelectorAll('.ant-modal-content, [role="dialog"]')).some(m => {
+                            const st = getComputedStyle(m);
+                            return st.display !== 'none' && st.visibility !== 'hidden' && m.offsetParent !== null;
+                        });
+                        """
+                    )
+                )
+            except Exception:
+                pass
+            if not modal_still_open:
+                time.sleep(0.8)
+                logger.info(f"✅ Đã đóng hộp thoại Add Youtube ({yt_url}) trên {region_name}, tiếp tục điền form!")
+                return True
+            time.sleep(0.5)
+
+    logger.warning(f"⚠️ Hộp thoại Add Youtube trên {region_name} chưa đóng hẳn sau {max_url_tries} lần thử, vẫn tiếp tục...")
+    return True
+
+
 def _register_affiliate(
     driver: WebDriver, affiliate_url: str, fb_profile_url: str,
     fb_uid: str, fb_password: str, region_name: str,
@@ -3996,6 +4574,7 @@ def _register_affiliate(
                     logger.warning("⚠️ Phát hiện màn hình 'Mobile Phone Verification' sau khi login -> Bỏ qua luồng này!")
                     raise LoginFailedError("Shopee yêu cầu xác minh SĐT (Mobile Phone Verification)")
                 _wait_for_captcha(driver)
+                _accept_shopee_consent_modal_if_present(driver)
                 time.sleep(2)
                 if _is_shopee_phone_verification(driver):
                     logger.warning("⚠️ Phát hiện màn hình 'Mobile Phone Verification' sau khi giải Captcha -> Bỏ qua luồng này!")
@@ -4044,10 +4623,18 @@ def _register_affiliate(
         is_shopee_my_or_id = _is_shopee_my_or_id_region(region_name, affiliate_url)
         is_shopee_vn = _is_shopee_vn_region(region_name, affiliate_url)
         is_shopee_th = _is_shopee_th_region(region_name, affiliate_url)
-        auto_has_shopee_card = (is_shopee_vn or is_shopee_th) and (_is_shopee_platform_linked(driver) or _has_shopee_promotion_card(driver))
-        effective_skip_social = (skip_social_link or is_shopee_ph or is_shopee_vn or is_shopee_th) and not is_shopee_my_or_id and not auto_has_shopee_card
+        auto_has_shopee_card = is_shopee_vn and (_is_shopee_platform_linked(driver) or _has_shopee_promotion_card(driver))
+        effective_skip_social = (
+            (skip_social_link or is_shopee_ph or is_shopee_vn)
+            and not is_shopee_my_or_id
+            and not auto_has_shopee_card
+            and not is_shopee_th
+        )
 
-        if is_shopee_my_or_id or auto_has_shopee_card:
+        if is_shopee_th:
+            if not _link_youtube_promotion_platform(driver, region_name):
+                return "", ""
+        elif is_shopee_my_or_id or auto_has_shopee_card:
             if not _link_shopee_promotion_platform(driver, region_name):
                 return "", ""
         elif not effective_skip_social:
@@ -4607,21 +5194,88 @@ def _register_affiliate(
                     otp_inp.clear()
                     otp_inp.send_keys(otp_code)
                 logger.info(f"✅ Đã điền mã OTP Shopee Affiliate: {otp_code}")
-                time.sleep(1.5)
+                time.sleep(1.2)
 
-                next_btn_selectors = [
-                    (By.XPATH, "//button[normalize-space()='Next' or normalize-space()='NEXT' or normalize-space()='Tiếp theo' or normalize-space()='TIẾP THEO' or normalize-space()='Xác nhận' or normalize-space()='XÁC NHẬN']"),
-                    (By.XPATH, "//button[contains(., 'Next') or contains(., 'NEXT') or contains(., 'Tiếp theo') or contains(., 'Xác nhận')]"),
-                ]
-                for by, value in next_btn_selectors:
-                    try:
-                        nbtn = wait_for_element(driver, by, value, timeout=5, condition="clickable")
-                        if nbtn:
-                            safe_click(nbtn, delay=3.0)
+                def _click_otp_next_btn() -> bool:
+                    # Ưu tiên cuộn nút NEXT vào giữa màn hình (tránh bị cắt đáy ở cửa sổ 951x511) + fallback JS click
+                    next_btn_selectors = [
+                        (
+                            By.XPATH,
+                            "//button[normalize-space()='Next' or normalize-space()='NEXT'"
+                            " or normalize-space()='Verify' or normalize-space()='Confirm'"
+                            " or normalize-space()='Tiếp theo' or normalize-space()='TIẾP THEO'"
+                            " or normalize-space()='Xác nhận' or normalize-space()='XÁC NHẬN'"
+                            " or normalize-space()='ถัดไป' or normalize-space()='ยืนยัน' or normalize-space()='ตกลง']",
+                        ),
+                        (
+                            By.XPATH,
+                            "//button[contains(., 'Next') or contains(., 'NEXT') or contains(., 'Tiếp theo')"
+                            " or contains(., 'Xác nhận') or contains(., 'ถัดไป') or contains(., 'ยืนยัน')]",
+                        ),
+                    ]
+                    for by, value in next_btn_selectors:
+                        try:
+                            nbtn = wait_for_element(driver, by, value, timeout=4, condition="visible")
+                            if not nbtn:
+                                continue
+                            if nbtn.get_attribute("disabled") is not None:
+                                continue
+                            try:
+                                driver.execute_script(
+                                    "arguments[0].scrollIntoView({block: 'center', inline: 'center'});",
+                                    nbtn,
+                                )
+                                time.sleep(0.25)
+                            except Exception:
+                                pass
+                            clicked_ok = safe_click(nbtn, delay=2.5)
+                            if not clicked_ok:
+                                driver.execute_script(
+                                    """
+                                    const el = arguments[0];
+                                    try { el.scrollIntoView({block: 'center', inline: 'center'}); } catch (e) {}
+                                    try { el.focus(); } catch (e) {}
+                                    try { el.dispatchEvent(new PointerEvent('pointerdown', {bubbles: true, cancelable: true})); } catch (e) {}
+                                    try { el.dispatchEvent(new MouseEvent('mousedown', {bubbles: true, cancelable: true})); } catch (e) {}
+                                    try { el.dispatchEvent(new PointerEvent('pointerup', {bubbles: true, cancelable: true})); } catch (e) {}
+                                    try { el.dispatchEvent(new MouseEvent('mouseup', {bubbles: true, cancelable: true})); } catch (e) {}
+                                    el.click();
+                                    """,
+                                    nbtn,
+                                )
+                                time.sleep(2.5)
                             logger.info("✅ Đã click 'NEXT' xác minh Email Shopee Affiliate!")
-                            break
+                            return True
+                        except Exception:
+                            continue
+                    # Fallback JS thuần khi nút bị cắt khỏi viewport
+                    try:
+                        js_lbl = driver.execute_script(
+                            """
+                            const targets = new Set(['next', 'verify', 'confirm', 'tiếp theo', 'xác nhận', 'ถัดไป', 'ยืนยัน', 'ตกลง']);
+                            for (const b of document.querySelectorAll('button, [role="button"]')) {
+                                const st = getComputedStyle(b);
+                                if (st.display === 'none' || st.visibility === 'hidden') continue;
+                                if (b.disabled || b.hasAttribute('disabled')) continue;
+                                const t = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim();
+                                if (targets.has(t.toLowerCase())) {
+                                    b.scrollIntoView({block: 'center', inline: 'center'});
+                                    b.click();
+                                    return t;
+                                }
+                            }
+                            return '';
+                            """
+                        )
+                        if js_lbl:
+                            time.sleep(2.5)
+                            logger.info(f"✅ Đã click '{js_lbl}' (JS fallback) xác minh Email Shopee Affiliate!")
+                            return True
                     except Exception:
-                        continue
+                        pass
+                    return False
+
+                _click_otp_next_btn()
             else:
                 logger.error(f"Không lấy được mã OTP Shopee Affiliate từ {tempmail_address}")
                 return "", ""
@@ -4637,6 +5291,7 @@ def _register_affiliate(
 
         driver.implicitly_wait(0)
         last_log_Bucket = 0
+        last_retry_next_at = wait_start
         try:
             while time.time() - wait_start < max_wait_success:
                 check_browser_alive(driver)
@@ -4663,6 +5318,36 @@ def _register_affiliate(
                         logger.info("✅ Đã hiện thông báo 'Registration Submitted Successfully!' — Đăng ký Affiliate thành công!")
                         reg_success = True
                         break
+
+                    # Nếu vẫn đang kẹt trên /verify/email hoặc /verify/sms mà đã điền đủ 6 số OTP và nút NEXT đang bật -> tự bấm lại!
+                    if (
+                        ("/verify/email" in cur_u or "/verify/sms" in cur_u)
+                        and (time.time() - last_retry_next_at >= 6.0)
+                    ):
+                        retried_lbl = driver.execute_script(
+                            """
+                            const inps = Array.from(document.querySelectorAll("input[maxlength='1'], input[maxlength='6'], input[autocomplete='one-time-code'], input[type='tel']"));
+                            const totalLen = inps.map(i => (i.value || '').trim()).join('').length;
+                            if (totalLen < 6) return '';
+                            const targets = new Set(['next', 'verify', 'confirm', 'tiếp theo', 'xác nhận', 'ถัดไป', 'ยืนยัน', 'ตกลง']);
+                            for (const b of document.querySelectorAll('button, [role="button"]')) {
+                                const st = getComputedStyle(b);
+                                if (st.display === 'none' || st.visibility === 'hidden') continue;
+                                if (b.disabled || b.hasAttribute('disabled')) continue;
+                                if ((b.getAttribute('aria-disabled') || '').toLowerCase() === 'true') continue;
+                                const t = (b.innerText || b.textContent || '').replace(/\\s+/g, ' ').trim();
+                                if (targets.has(t.toLowerCase())) {
+                                    b.scrollIntoView({block: 'center', inline: 'center'});
+                                    b.click();
+                                    return t;
+                                }
+                            }
+                            return '';
+                            """
+                        )
+                        if retried_lbl:
+                            last_retry_next_at = time.time()
+                            logger.info(f"🔄 Trang vẫn ở /verify/email với đủ 6 số OTP -> tự bấm lại nút '{retried_lbl}'!")
                 except (BrowserClosedError, LoginFailedError):
                     raise
                 except Exception as e:
@@ -4942,6 +5627,7 @@ def login_shopee_account_via_facebook(
 
         time.sleep(2)
         ensure_valid_window(driver, url_hint="shopee")
+        _accept_shopee_consent_modal_if_present(driver)
         if _is_shopee_phone_verification(driver):
             logger.warning("⚠️ Phát hiện màn hình 'Mobile Phone Verification' sau khi login FB -> Bỏ qua luồng này!")
             raise LoginFailedError("Shopee yêu cầu xác minh SĐT (Mobile Phone Verification)")
@@ -4952,6 +5638,9 @@ def login_shopee_account_via_facebook(
         while time.time() < post_fb_deadline:
             check_browser_alive(driver)
             ensure_valid_window(driver, url_hint="shopee")
+            if _accept_shopee_consent_modal_if_present(driver):
+                post_fb_deadline = max(post_fb_deadline, time.time() + 25.0)
+                continue
             if _is_shopee_phone_verification(driver):
                 logger.warning("⚠️ Phát hiện màn hình 'Mobile Phone Verification' trên Shopee -> Bỏ qua luồng này!")
                 raise LoginFailedError("Shopee yêu cầu xác minh SĐT (Mobile Phone Verification)")
@@ -5184,6 +5873,9 @@ def login_shopee_account_via_google(
         while time.time() < post_oauth_deadline:
             check_browser_alive(driver)
             ensure_valid_window(driver, url_hint="shopee")
+            if _accept_shopee_consent_modal_if_present(driver):
+                post_oauth_deadline = max(post_oauth_deadline, time.time() + 25.0)
+                continue
             _complete_shopee_social_signup_if_prompted(driver)
             if _is_shopee_phone_verification(driver):
                 logger.warning("⚠️ Phát hiện màn hình 'Mobile Phone Verification' trên Shopee -> Bỏ qua luồng này!")
@@ -5531,6 +6223,10 @@ def _try_select_sms_delivery_modal(driver: WebDriver) -> bool:
       2. Hộp thoại xác nhận gửi OTP qua SMS -> bấm OK / Continue / Confirm / Send via SMS
     Trả về True nếu đã bấm một nút trong hộp thoại.
     """
+    # -1. Hộp thoại Marketing / Policies ('Accept' / 'Agree' / 'ยอมรับ') trên Shopee TH & các thị trường
+    if _accept_shopee_consent_modal_if_present(driver):
+        return True
+
     try:
         body_low = (driver.execute_script("return document.body ? document.body.innerText : '';") or "").lower()
     except Exception:
@@ -6177,6 +6873,9 @@ def register_shopee_by_phone(
                 finish_deadline = time.time() + 25.0
                 while time.time() < finish_deadline:
                     check_browser_alive(driver)
+                    if _accept_shopee_consent_modal_if_present(driver):
+                        time.sleep(1.0)
+                        continue
                     logged_user = _check_shopee_logged_in_user(driver)
                     if logged_user:
                         break

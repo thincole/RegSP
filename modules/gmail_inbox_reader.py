@@ -52,6 +52,7 @@ _LINK_HINTS = ("confirm", "verify", "verification", "activate", "validation", "t
                "shopee", "google.com/vf-", "magic", "reset")
 _CODE_PATTERNS = (
     r"\b(?:mã|code|otp|pin)\b\D{0,24}\b(\d{4,6})\b",
+    r"(?:รหัสยืนยัน|รหัส|ยืนยันอีเมล)\D{0,40}\b(\d{6})\b",
     r"\b(\d{6})\b\D{0,12}\b(?:là mã|is your|as your)\b",
 )
 
@@ -358,7 +359,8 @@ def _read_open_message(driver, fallback_subject: str = "", fallback_sender: str 
 
 
 _CONFIRM_TEXT = ("here", "click here", "confirm", "verify", "xác nhận", "tại đây",
-                 "bấm vào đây", "klik", "sini", "konfirmasi")
+                 "bấm vào đây", "klik", "sini", "konfirmasi",
+                 "ที่นี่", "คลิกที่นี่", "ยืนยัน", "กดที่นี่")
 _BAD_HREF = ("unsubscribe", "privacy", "terms", "help.shopee", "universal-link",
              "play.google.com", "apps.apple.com", "app.appsflyer", "careers.shopee",
              "facebook.com", "instagram.com", "twitter.com", "tiktok.com", "youtube.com",
@@ -412,7 +414,7 @@ def _join_split_digits(text: str) -> str:
     Ghép mã bị tách rời thành từng ô một (VD '5 8 3 4 8 2' -> '583482').
     """
     working = text or ""
-    pattern = re.compile(r"\b(\d(?:[ \t\-.]{1,2}\d){5,7})\b")
+    pattern = re.compile(r"(?<!\d)(\d(?:[ \t]{1,2}\d){5,7})(?!\d)")
     for match in pattern.finditer(working):
         digits = re.sub(r"\D", "", match.group(1))
         if 4 <= len(digits) <= 8:

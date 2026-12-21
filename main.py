@@ -27,13 +27,7 @@ from modules.gemlogin_manager import (
 )
 from modules.fast_white_captcha import check_white_captcha_headless_cdp
 from modules.facebook_login import login_facebook
-from modules.gmail_login import (
-    login_gmail,
-    setup_gmail_forwarding,
-    accept_google_i_understand_if_present,
-    GMAIL_INBOX_URL,
-    GOOGLE_LOGIN_URL,
-)
+from modules.gmail_login import login_gmail, setup_gmail_forwarding, GOOGLE_LOGIN_URL
 from modules.hotmail_login import (
     login_hotmail,
     setup_hotmail_forwarding,
@@ -1131,17 +1125,26 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
         manual_login_completed = True
         need_fwd_after_manual = bool(getattr(config, "GMAIL_FORWARDING_ENABLED", True))
         post_step1_after_manual = [s for s in selected_steps if s in (2, 3, 4, 5)]
+        if not need_fwd_after_manual and not post_step1_after_manual:
+            logger.info(
+                f"✅ Dòng {row_index} ({profile_name}): Đã lưu phiên đăng nhập Gmail thủ công vào profile!"
+            )
+            return True
 
-        # Sau khi đăng nhập email/pass thủ công: mở lại profile để tự bấm 'I understand'
-        # (nếu Google còn dừng ở màn hình chào mừng/điều khoản) rồi chạy tiếp Forwarding / Shopee.
-        next_skip_proxy = bool(step1_no_proxy and (need_fwd_after_manual or not post_step1_after_manual))
+        # Còn bước Forwarding hoặc các bước Shopee (2/3/4/5) -> mở lại profile gắn Selenium
+        next_skip_proxy = bool(step1_no_proxy and need_fwd_after_manual)
         already_reopened_with_proxy = not next_skip_proxy
+        next_start_url = (
+            "about:blank"
+            if need_fwd_after_manual
+            else _initial_profile_start_url(region, "gmail", post_step1_after_manual)
+        )
         try:
             profile_info = start_profile(
                 profile_id,
                 window_slot=window_slot,
                 total_windows=_WINDOW_COUNT,
-                start_url=GMAIL_INBOX_URL,
+                start_url=next_start_url,
                 skip_proxy=next_skip_proxy,
             )
             profile_info["_region"] = region_code
@@ -1154,48 +1157,6 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
             except Exception:
                 pass
             return False
-
-        # Tự bấm 'I understand' nếu Google hiển thị màn hình điều khoản sau khi login email/pass thủ công
-        try:
-            accepted_ok = accept_google_i_understand_if_present(driver, gmail_email=gmail_email)
-            if not accepted_ok:
-                logger.warning(
-                    f"Dòng {row_index} ({profile_name}): Chưa xác nhận vào được hộp thư Gmail sau bước kiểm tra 'I understand' -> tiếp tục luồng hiện tại."
-                )
-        except Exception as e:
-            if is_browser_closed_exception(e):
-                logger.warning(
-                    f"🛑 Dòng {row_index} ({profile_name}): Trình duyệt đã bị đóng trong lúc tự bấm 'I understand'."
-                )
-                try:
-                    _unregister_driver(driver)
-                except Exception:
-                    pass
-                try:
-                    stop_profile(profile_id)
-                except Exception:
-                    pass
-                return True
-            logger.warning(f"Dòng {row_index} ({profile_name}): Lỗi khi tự bấm 'I understand' - {e}")
-
-        if not need_fwd_after_manual and not post_step1_after_manual:
-            logger.info(
-                f"✅ Dòng {row_index} ({profile_name}): Đã lưu phiên đăng nhập Gmail thủ công (và kiểm tra 'I understand') vào profile!"
-            )
-            try:
-                _unregister_driver(driver)
-            except Exception:
-                pass
-            try:
-                if getattr(driver, "service", None) and getattr(driver.service, "process", None):
-                    driver.service.process.kill()
-            except Exception:
-                pass
-            try:
-                stop_profile(profile_id)
-            except Exception:
-                pass
-            return True
     else:
         initial_url = _initial_profile_start_url(region, "gmail", selected_steps)
         try:

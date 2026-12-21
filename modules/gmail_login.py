@@ -1210,23 +1210,21 @@ def _handle_google_post_login_prompts(
                 if rec_tiles:
                     continue
 
-            # 3. Màn hình điều khoản / speedbump ("I understand" / "Tôi hiểu" / "Tôi đã hiểu" / "I agree" / "Tôi đồng ý")
-            if (
-                any(k in cur_u for k in ("speedbump", "gaplustos", "consent"))
-                or any(
-                    k in body_low
-                    for k in (
-                        "i understand",
-                        "tôi hiểu",
-                        "tôi đã hiểu",
-                        "welcome to your new account",
-                        "chào mừng bạn đến với tài khoản mới",
+            # 3. Màn hình điều khoản / speedbump ("I understand" / "Tôi hiểu" / "I agree" / "Tôi đồng ý")
+            if any(k in cur_u for k in ("speedbump", "gaplustos", "consent")) or "i understand" in body_low or "tôi hiểu" in body_low:
+                agree_btns = [
+                    b for b in driver.find_elements(
+                        By.XPATH,
+                        "//button[contains(., 'I understand') or contains(., 'Tôi hiểu') or contains(., 'I agree') or contains(., 'Tôi đồng ý') or contains(., 'Accept')]"
+                        " | //input[@type='submit' and (@value='I understand' or @value='Tôi hiểu' or @id='confirm')]",
                     )
-                )
-            ):
-                clicked_label = _click_google_terms_accept_button(driver)
-                if clicked_label:
-                    logger.info(f"Bấm xác nhận điều khoản Google ('{clicked_label}')...")
+                    if b.is_displayed()
+                ]
+                if agree_btns:
+                    logger.info("Bấm xác nhận điều khoản Google ('I understand' / 'Accept')...")
+                    if not safe_click(agree_btns[0], delay=2.5):
+                        driver.execute_script("arguments[0].click();", agree_btns[0])
+                        time.sleep(2.5)
                     continue
 
             # 4. Bỏ qua lời nhắc tạo Passkey / thêm SĐT / cập nhật bảo mật ("Not now" / "Để sau" / "Skip" / "Bỏ qua")
@@ -1326,181 +1324,6 @@ def _handle_google_post_login_prompts(
                 pass
 
 
-def _is_google_tos_or_post_login_screen(driver: WebDriver) -> bool:
-    """Kiểm tra trình duyệt có đang ở màn hình sau đăng nhập / điều khoản 'I understand' của Google hay không."""
-    try:
-        cur_u = (driver.current_url or "").lower()
-    except Exception:
-        return False
-    if "mail.google.com/mail" in cur_u and "accounts.google.com" not in cur_u:
-        return False
-    if any(k in cur_u for k in ("speedbump", "gaplustos", "consent", "gds.google.com", "passkeyenrollment")):
-        return True
-    try:
-        body_low = _normalize_prompt_text(
-            driver.execute_script("return document.body ? document.body.innerText : '';") or ""
-        )
-    except Exception:
-        body_low = ""
-    return any(
-        k in body_low
-        for k in (
-            "i understand",
-            "tôi hiểu",
-            "tôi đã hiểu",
-            "welcome to your new account",
-            "chào mừng bạn đến với tài khoản mới",
-        )
-    )
-
-
-def _click_google_terms_accept_button(driver: WebDriver, delay: float = 2.5) -> Optional[str]:
-    """
-    Tìm và bấm nút 'I understand' / 'Tôi hiểu' / 'Tôi đã hiểu' (ưu tiên trước 'I agree' / 'Accept').
-    Luôn scrollIntoView vào giữa màn hình trước khi bấm và fallback JS click nếu bị lớp phủ chặn (VD cửa sổ 951x511).
-    """
-    priority_xpaths = [
-        (
-            "//button[contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i understand')"
-            " or contains(., 'Tôi hiểu') or contains(., 'tôi hiểu')"
-            " or contains(., 'Tôi đã hiểu') or contains(., 'tôi đã hiểu')]"
-            " | //*[@role='button'][contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i understand')"
-            " or contains(., 'Tôi hiểu') or contains(., 'tôi hiểu')"
-            " or contains(., 'Tôi đã hiểu') or contains(., 'tôi đã hiểu')]"
-            " | //input[(@type='submit' or @type='button') and ("
-            "contains(translate(@value, 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i understand')"
-            " or contains(@value, 'Tôi hiểu') or contains(@value, 'tôi hiểu')"
-            " or contains(@value, 'Tôi đã hiểu') or contains(@value, 'tôi đã hiểu')"
-            " or @id='confirm')]"
-        ),
-        (
-            "//button[contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i agree')"
-            " or contains(., 'Tôi đồng ý') or contains(., 'tôi đồng ý')"
-            " or contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'accept')"
-            " or contains(., 'Chấp nhận') or contains(., 'chấp nhận')]"
-            " | //*[@role='button'][contains(translate(normalize-space(.), 'ABCDEFGHIJKLMNOPQRSTUVWXYZ', 'abcdefghijklmnopqrstuvwxyz'), 'i agree')"
-            " or contains(., 'Tôi đồng ý') or contains(., 'tôi đồng ý')]"
-        ),
-    ]
-    with zero_implicit_wait(driver):
-        for xp in priority_xpaths:
-            try:
-                candidates = [el for el in driver.find_elements(By.XPATH, xp) if el.is_displayed()]
-            except Exception:
-                candidates = []
-            for btn in candidates:
-                try:
-                    if btn.get_attribute("disabled") is not None:
-                        continue
-                    label = (btn.text or btn.get_attribute("value") or "I understand").strip()
-                    try:
-                        driver.execute_script(
-                            "arguments[0].scrollIntoView({block: 'center', inline: 'center'});", btn
-                        )
-                        time.sleep(0.2)
-                    except Exception:
-                        pass
-                    if not safe_click(btn, delay=delay):
-                        driver.execute_script("arguments[0].click();", btn)
-                        time.sleep(delay)
-                    return label[:60]
-                except Exception:
-                    continue
-    return None
-
-
-def accept_google_i_understand_if_present(
-    driver: WebDriver,
-    gmail_email: str = "",
-    timeout: float = 25.0,
-) -> bool:
-    """
-    Dành cho chế độ Đăng nhập thủ công (không CDP):
-    Sau khi người dùng nhập email/pass xong và tool mở lại profile, tự động vào Gmail Inbox;
-    nếu Google hiện màn hình chào mừng / điều khoản 'I understand' ('speedbump'/'gaplustos')
-    thì tự bấm 'I understand' (và bỏ qua lời nhắc Passkey 'Not now' / 'Skip' nếu có) để vào hẳn hộp thư.
-    KHÔNG bao giờ nhập mật khẩu hay thuê SMS.
-    """
-    gmail_clean = (gmail_email or "").strip()
-    try:
-        cur_u = (driver.current_url or "").lower()
-    except Exception:
-        cur_u = ""
-
-    if "mail.google.com/mail" not in cur_u and "accounts.google.com" not in cur_u and "gds.google.com" not in cur_u:
-        _safe_get(driver, GMAIL_INBOX_URL)
-        wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
-        time.sleep(2.5)
-
-    deadline = time.time() + max(5.0, float(timeout))
-    clicked_any = False
-    while time.time() < deadline:
-        check_browser_alive(driver)
-        if _is_gmail_inbox_loaded(driver, gmail_clean):
-            _dismiss_gmail_popups(driver, wait_seconds=1.0)
-            if clicked_any:
-                logger.info(f"✅ Đã tự động bấm 'I understand' và vào hộp thư Gmail ({gmail_clean})!")
-            else:
-                logger.info(f"✅ Gmail ({gmail_clean}) đã sẵn sàng trong hộp thư.")
-            return True
-
-        try:
-            cur_u = (driver.current_url or "").lower()
-        except Exception:
-            cur_u = ""
-
-        # Nếu Google đưa lại về form nhập email/password/challenge xác minh -> dừng ngay, không can thiệp
-        if _is_google_email_identifier_screen(driver, cur_u) or "/signin/challenge/" in cur_u:
-            logger.info(
-                f"ℹ️ Trang hiện tại không phải màn hình 'I understand' ({cur_u[:70]}) -> dừng bước bấm tự động."
-            )
-            return False
-
-        # Bấm 'I understand' / 'Tôi hiểu' / 'Tôi đã hiểu' / 'I agree' / 'Accept'
-        clicked_label = _click_google_terms_accept_button(driver, delay=2.5)
-        if clicked_label:
-            clicked_any = True
-            logger.info(f"✅ Đã tự động bấm '{clicked_label}' trên màn hình điều khoản Google!")
-            continue
-
-        # Nếu gặp màn hình nhắc Passkey / bảo mật phụ ('Not now' / 'Skip' / 'Để sau' / 'Bỏ qua')
-        if any(k in cur_u for k in ("gds.google.com", "myaccount.google.com", "passkeyenrollment", "speedbump")):
-            with zero_implicit_wait(driver):
-                try:
-                    skip_btns = [
-                        b for b in driver.find_elements(
-                            By.XPATH,
-                            "//button[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua' or .//span[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua']]"
-                            " | //a[normalize-space()='Not now' or normalize-space()='Để sau' or normalize-space()='Skip' or normalize-space()='Bỏ qua']",
-                        )
-                        if b.is_displayed()
-                    ]
-                except Exception:
-                    skip_btns = []
-                if skip_btns:
-                    try:
-                        driver.execute_script(
-                            "arguments[0].scrollIntoView({block: 'center', inline: 'center'});", skip_btns[0]
-                        )
-                        time.sleep(0.2)
-                    except Exception:
-                        pass
-                    if not safe_click(skip_btns[0], delay=2.0):
-                        driver.execute_script("arguments[0].click();", skip_btns[0])
-                        time.sleep(2.0)
-                    clicked_any = True
-                    logger.info("Bỏ qua màn hình nhắc Passkey / Bảo mật Google ('Not now' / 'Skip')...")
-                    continue
-                if "myaccount.google.com" in cur_u:
-                    _safe_get(driver, GMAIL_INBOX_URL)
-                    time.sleep(2.5)
-                    continue
-
-        time.sleep(1.5)
-
-    return _is_gmail_inbox_loaded(driver, gmail_clean)
-
-
 def login_gmail(
     driver: WebDriver,
     gmail_email: str,
@@ -1542,28 +1365,6 @@ def login_gmail(
             logger.info(f"✅ Gmail ({gmail_clean}) đã đăng nhập sẵn trong profile!")
             return True
 
-        # Trường hợp profile đã đăng nhập email/pass (VD sau khi Đăng nhập thủ công) nhưng Google
-        # còn dừng ở màn hình chào mừng / điều khoản 'I understand' ('speedbump'/'gaplustos')
-        if _is_google_tos_or_post_login_screen(driver):
-            logger.info("Phát hiện màn hình điều khoản / sau đăng nhập Google ('I understand') -> tự động xác nhận...")
-            _handle_google_post_login_prompts(
-                driver,
-                gmail_clean,
-                recovery_email,
-                twofa_secret,
-                gmail_password=gmail_password,
-                hupsms_api_key=hupsms_api_key,
-                hupsms_service_id=hupsms_service_id,
-                hupsms_network=hupsms_network,
-                hupsms_prefix=hupsms_prefix,
-                on_phone_verified=on_phone_verified,
-                hupsms_enabled=hupsms_enabled,
-            )
-            if _is_gmail_inbox_loaded(driver, gmail_clean):
-                _dismiss_gmail_popups(driver)
-                logger.info(f"✅ Đã xác nhận 'I understand' và vào hộp thư Gmail ({gmail_clean})!")
-                return True
-
         cur_u = (driver.current_url or "").lower()
         if "accounts.google.com" not in cur_u:
             _safe_get(driver, GOOGLE_LOGIN_URL)
@@ -1574,26 +1375,6 @@ def login_gmail(
             _dismiss_gmail_popups(driver)
             logger.info(f"✅ Gmail ({gmail_clean}) đã đăng nhập sẵn sau khi chuyển trang!")
             return True
-
-        if _is_google_tos_or_post_login_screen(driver):
-            logger.info("Phát hiện màn hình điều khoản / sau đăng nhập Google ('I understand') -> tự động xác nhận...")
-            _handle_google_post_login_prompts(
-                driver,
-                gmail_clean,
-                recovery_email,
-                twofa_secret,
-                gmail_password=gmail_password,
-                hupsms_api_key=hupsms_api_key,
-                hupsms_service_id=hupsms_service_id,
-                hupsms_network=hupsms_network,
-                hupsms_prefix=hupsms_prefix,
-                on_phone_verified=on_phone_verified,
-                hupsms_enabled=hupsms_enabled,
-            )
-            if _is_gmail_inbox_loaded(driver, gmail_clean):
-                _dismiss_gmail_popups(driver)
-                logger.info(f"✅ Đã xác nhận 'I understand' và vào hộp thư Gmail ({gmail_clean})!")
-                return True
 
         # Kiểm tra màn hình 'Choose an account' (Chọn tài khoản)
         clicked_existing_tile = False

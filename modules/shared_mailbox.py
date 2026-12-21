@@ -29,6 +29,9 @@ DEFAULT_SHARED_MAILBOXES = ("admin@nguyenmaucole.io.vn",)
 
 _CLAIM_LOCK = threading.Lock()
 _CLAIMED_IDS: Set[int] = set()
+_MAILBOX_CACHE_LOCK = threading.Lock()
+_MAILBOX_CACHE: dict = {}
+_MAILBOX_FETCH_LOCKS: dict = {}
 
 
 @dataclass
@@ -70,29 +73,55 @@ def _parse_utc_stamp(received_at: str) -> float:
     return 0.0
 
 
-def fetch_mailbox(address: str, timeout: float = 12.0) -> List[SharedMail]:
-    url = API_BASE + "?" + urllib.parse.urlencode({"address": address})
-    request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(request, timeout=timeout) as response:
-        payload = json.loads(response.read().decode("utf-8", errors="ignore"))
-    mails: List[SharedMail] = []
-    for item in payload if isinstance(payload, list) else []:
-        if not isinstance(item, dict):
-            continue
-        try:
-            body_src = item.get("body_html") or item.get("body") or item.get("body_text") or ""
-            mails.append(SharedMail(
-                id=int(item.get("id") or 0),
-                recipient=(item.get("recipient") or "").strip().lower(),
-                sender=(item.get("sender") or "").strip(),
-                subject=(item.get("subject") or "").strip(),
-                text=_plain(body_src),
-                received_at=(item.get("received_at") or "").strip(),
-                raw=item,
-            ))
-        except Exception:
-            continue
-    return mails
+def fetch_mailbox(address: str, timeout: float = 12.0, max_age: float = 2.5) -> List[SharedMail]:
+    addr_key = (address or "").strip().lower()
+    now = time.monotonic()
+    if max_age > 0 and addr_key:
+        with _MAILBOX_CACHE_LOCK:
+            cached = _MAILBOX_CACHE.get(addr_key)
+            if cached and (now - cached[0]) <= max_age:
+                return list(cached[1])
+            addr_lock = _MAILBOX_FETCH_LOCKS.setdefault(addr_key, threading.Lock())
+    else:
+        addr_lock = None
+
+    def _do_fetch() -> List[SharedMail]:
+        url = API_BASE + "?" + urllib.parse.urlencode({"address": address})
+        request = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(request, timeout=timeout) as response:
+            payload = json.loads(response.read().decode("utf-8", errors="ignore"))
+        mails: List[SharedMail] = []
+        for item in payload if isinstance(payload, list) else []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                body_src = item.get("body_html") or item.get("body") or item.get("body_text") or ""
+                mails.append(SharedMail(
+                    id=int(item.get("id") or 0),
+                    recipient=(item.get("recipient") or "").strip().lower(),
+                    sender=(item.get("sender") or "").strip(),
+                    subject=(item.get("subject") or "").strip(),
+                    text=_plain(body_src),
+                    received_at=(item.get("received_at") or "").strip(),
+                    raw=item,
+                ))
+            except Exception:
+                continue
+        return mails
+
+    if addr_lock is None:
+        return _do_fetch()
+
+    with addr_lock:
+        now2 = time.monotonic()
+        with _MAILBOX_CACHE_LOCK:
+            cached = _MAILBOX_CACHE.get(addr_key)
+            if cached and (now2 - cached[0]) <= max_age:
+                return list(cached[1])
+        mails = _do_fetch()
+        with _MAILBOX_CACHE_LOCK:
+            _MAILBOX_CACHE[addr_key] = (time.monotonic(), mails)
+        return list(mails)
 
 
 def snapshot_ids(mailboxes: Sequence[str] = DEFAULT_SHARED_MAILBOXES) -> Set[int]:
@@ -109,7 +138,7 @@ def snapshot_ids(mailboxes: Sequence[str] = DEFAULT_SHARED_MAILBOXES) -> Set[int
 
 
 def _join_split_digits(text: str) -> str:
-    for m in re.finditer(r"(?<!\d)(\d(?:[ \t\-.]{1,2}\d){5})(?!\d)", text or ""):
+    for m in re.finditer(r"(?<!\d)(\d(?:[ \t]{1,2}\d){5})(?!\d)", text or ""):
         joined = re.sub(r"\D", "", m.group(1))
         if len(joined) == 6:
             return joined
@@ -122,6 +151,7 @@ def _extract_code(text: str) -> str:
     low = src.lower()
     for pattern in (
         r"\b(?:mã|code|otp|pin|verification\s+code|kode)\b\D{0,24}(?<!#)\b(\d{6})\b",
+        r"(?:รหัสยืนยัน|รหัส|ยืนยันอีเมล)\D{0,40}(?<!#)\b(\d{6})\b",
         r"(?<!#)\b(\d{6})\b\D{0,18}\b(?:is your|as your|là mã)\b",
     ):
         match = re.search(pattern, low)
