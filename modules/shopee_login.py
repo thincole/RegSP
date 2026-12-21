@@ -4385,6 +4385,12 @@ def _link_youtube_promotion_platform(driver: WebDriver, region_name: str, youtub
             try:
                 btn = wait_for_element(driver, by, value, timeout=5, condition="clickable")
                 if btn:
+                    btn_label = ""
+                    try:
+                        btn_label = (btn.text or "").strip()
+                    except Exception:
+                        pass
+                    btn_label = btn_label or "Confirm"
                     try:
                         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", btn)
                         time.sleep(0.2)
@@ -4393,7 +4399,7 @@ def _link_youtube_promotion_platform(driver: WebDriver, region_name: str, youtub
                     if not safe_click(btn, delay=1.5):
                         driver.execute_script("arguments[0].click();", btn)
                         time.sleep(1.5)
-                    logger.info(f"✅ Đã bấm '{(btn.text or 'Confirm').strip()}' trong hộp thoại Add Youtube")
+                    logger.info(f"✅ Đã bấm '{btn_label}' trong hộp thoại Add Youtube")
                     confirm_clicked = True
                     break
             except Exception:
@@ -5025,8 +5031,16 @@ def _register_affiliate(
             try:
                 btn = wait_for_element(driver, by, value, timeout=5, condition="clickable")
                 if btn:
-                    safe_click(btn, delay=2.5)
-                    logger.info(f"✅ Đã click '{btn.text.strip()}'")
+                    btn_label = ""
+                    try:
+                        btn_label = (btn.text or "").strip()
+                    except Exception:
+                        pass
+                    btn_label = btn_label or "Verify & Submit"
+                    if not safe_click(btn, delay=2.5):
+                        driver.execute_script("arguments[0].click();", btn)
+                        time.sleep(2.5)
+                    logger.info(f"✅ Đã click '{btn_label}'")
                     submit_clicked = True
                     break
             except Exception:
