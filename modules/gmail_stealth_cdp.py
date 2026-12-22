@@ -29,26 +29,57 @@ GOOGLE_LOGIN_URL = (
 class _StealthShardXClient:
     """Client WebSocket CDP tối giản — chỉ dùng `Script.run` và `Motion.*` (tuyệt đối không gọi `Runtime.enable`)."""
 
-    def __init__(self, ws_url: str, timeout: float = 25.0):
+    def __init__(self, ws_url: str, remote_address: str = "", timeout: float = 65.0):
         import websocket  # websocket-client
 
+        self._ws_mod = websocket
         self.ws_url = ws_url
-        self.ws = websocket.create_connection(ws_url, timeout=timeout)
+        self.remote_address = remote_address
+        self.timeout = float(timeout)
+        self.ws = websocket.create_connection(ws_url, timeout=self.timeout)
         self._cid = 0
         self._pointer_created = False
 
+    def _reconnect(self) -> bool:
+        try:
+            self.ws.close()
+        except Exception:
+            pass
+        self._pointer_created = False
+        new_ws = self.ws_url
+        if self.remote_address:
+            found_ws, _ = _find_page_ws(self.remote_address, timeout=10.0)
+            if found_ws:
+                new_ws = found_ws
+        if not new_ws:
+            return False
+        self.ws_url = new_ws
+        self.ws = self._ws_mod.create_connection(self.ws_url, timeout=self.timeout)
+        return True
+
     def send(self, method: str, params: Optional[dict] = None) -> dict:
-        self._cid += 1
-        my_id = self._cid
-        payload = {"id": my_id, "method": method, "params": params or {}}
-        self.ws.send(json.dumps(payload))
-        while True:
-            raw = self.ws.recv()
-            msg = json.loads(raw)
-            if msg.get("id") == my_id:
-                if "error" in msg:
-                    raise RuntimeError(f"ShardX CDP {method} error: {msg['error']}")
-                return msg.get("result") or {}
+        last_exc = None
+        for attempt in range(2):
+            self._cid += 1
+            my_id = self._cid
+            payload = {"id": my_id, "method": method, "params": params or {}}
+            try:
+                self.ws.send(json.dumps(payload))
+                while True:
+                    raw = self.ws.recv()
+                    msg = json.loads(raw)
+                    if msg.get("id") == my_id:
+                        if "error" in msg:
+                            raise RuntimeError(f"ShardX CDP {method} error: {msg['error']}")
+                        return msg.get("result") or {}
+            except (OSError, self._ws_mod.WebSocketException) as exc:
+                last_exc = exc
+                if attempt == 0 and self._reconnect():
+                    logger.debug(f"[Stealth] Đã tự nối lại WebSocket CDP sau lỗi tạm thời: {exc}")
+                    time.sleep(0.5)
+                    continue
+                raise
+        raise RuntimeError(f"ShardX CDP {method} thất bại: {last_exc}")
 
     def run_js(self, source: str) -> Any:
         res = self.send("Script.run", {"source": source})
@@ -589,11 +620,21 @@ def stealth_login_gmail_cdp(
 
     sx: Optional[_StealthShardXClient] = None
     try:
-        sx = _StealthShardXClient(page_ws, timeout=25.0)
-        # Kiểm tra nhanh ShardX `Script.run` có hoạt động không
-        probe = sx.run_js("({ href: location.href || '', title: document.title || '' })")
+        sx = _StealthShardXClient(page_ws, remote_address=remote_address, timeout=65.0)
+        # Kiểm tra nhanh ShardX `Script.run` có hoạt động không (chịu được proxy tải chậm >25s)
+        probe = None
+        for _p_try in range(3):
+            if stop_flag is not None and stop_flag.is_set():
+                return "stopped", "Đã dừng theo yêu cầu"
+            try:
+                probe = sx.run_js("({ href: location.href || '', title: document.title || '' })")
+                if isinstance(probe, dict):
+                    break
+            except Exception as _pe:
+                logger.debug(f"[Stealth Gmail] Chờ tab phản hồi Script.run (lần {_p_try + 1}/3): {_pe}")
+                time.sleep(2.0)
         if not isinstance(probe, dict):
-            return "unavailable", "Script.run không phản hồi hợp lệ"
+            return "unavailable", "Trang đăng nhập Google không phản hồi (proxy chậm hoặc lỗi mạng)"
 
         logger.info(f"🛡️ [Stealth Gmail] Bắt đầu đăng nhập không ChromeDriver cho {gmail_clean} (tab={init_url[:65]})")
 
@@ -602,12 +643,12 @@ def stealth_login_gmail_cdp(
             sx.send("Page.navigate", {"url": GOOGLE_LOGIN_URL})
             time.sleep(1.5)
 
-        # Chờ trang đầu tiên tải & ổn định hoàn toàn (chỉ 1 lần wait duy nhất)
+        # Chờ trang đầu tiên tải & ổn định hoàn toàn (tăng timeout 60s cho proxy chậm khi mở nhiều luồng)
         _wait_google_botguard_ready(
             sx,
             "Trang đăng nhập Gmail",
             required_selector="",
-            timeout=35.0,
+            timeout=60.0,
             quiet=3.2,
             stop_flag=stop_flag,
         )
@@ -722,15 +763,75 @@ def stealth_login_gmail_cdp(
                 gmail_clean,
                 is_password=False,
             ):
-                return "challenge", "Không thấy ô nhập Email trên trang Google"
+                return "unavailable", "Không thấy ô nhập Email trên trang Google"
 
-            time.sleep(random.uniform(0.8, 1.4))
-            next_btn = _find_visible_box(sx, "#identifierNext button, #identifierNext", scroll_first=True)
-            if next_btn:
-                sx.click_box(next_btn)
-            else:
-                sx.press_key("Enter")
-            time.sleep(1.8)
+            # Đóng bong bóng gợi ý "Use passkey from another device" của Chrome (tránh che nút Next)
+            try:
+                sx.press_key("Escape")
+                time.sleep(0.35)
+            except Exception:
+                pass
+
+            time.sleep(random.uniform(0.6, 1.1))
+            # Bấm Next và xác nhận trang ĐÃ chuyển khỏi màn nhập Email (tối đa 3 lần nếu bong bóng passkey nuốt click)
+            for submit_try in range(3):
+                if submit_try == 0:
+                    next_btn = _find_visible_box(sx, "#identifierNext button, #identifierNext", scroll_first=True)
+                    if next_btn:
+                        sx.click_box(next_btn)
+                    else:
+                        sx.press_key("Enter")
+                elif submit_try == 1:
+                    logger.info(f"🛡️ [Stealth Gmail] Màn Email chưa chuyển trang -> đóng popup passkey & ấn Enter ({gmail_clean})...")
+                    try:
+                        sx.press_key("Escape")
+                        time.sleep(0.25)
+                    except Exception:
+                        pass
+                    em_box = _find_visible_box(sx, "input#identifierId, input[type='email'], input[name='identifier']", scroll_first=False)
+                    if em_box:
+                        sx.click_box(em_box)
+                        time.sleep(0.2)
+                    sx.press_key("Enter")
+                else:
+                    next_btn = _find_visible_box(sx, "#identifierNext button, #identifierNext", scroll_first=True)
+                    if next_btn:
+                        sx.click_box(next_btn)
+                    else:
+                        sx.press_key("Enter")
+
+                # Chờ tối đa 6s xem trang đã rời màn nhập Email hoặc hiện ô Password chưa
+                left_email = False
+                for _w in range(12):
+                    time.sleep(0.5)
+                    chk = sx.run_js(
+                        """(() => {
+                            const href = (location.href || '').toLowerCase();
+                            const body = (document.body ? document.body.innerText : '').toLowerCase();
+                            const pwd = document.querySelector("input[name='Passwd'], input[type='password']");
+                            const pwdVis = Boolean(pwd && getComputedStyle(pwd).display !== 'none' && pwd.getBoundingClientRect().width > 20);
+                            const idEl = document.querySelector("input#identifierId, input[name='identifier']");
+                            const idVis = Boolean(idEl && getComputedStyle(idEl).display !== 'none' && idEl.getBoundingClientRect().width > 20);
+                            const busy = Array.from(document.querySelectorAll('[role="progressbar"], [aria-busy="true"]')).some(el => {
+                                if (el.getAttribute('aria-hidden') === 'true') return false;
+                                const s = getComputedStyle(el);
+                                return s.display !== 'none' && s.visibility !== 'hidden' && el.getBoundingClientRect().width > 10;
+                            });
+                            return {
+                                pwdVis, idVis, busy,
+                                notFound: body.includes("couldn't find your google account") || body.includes("không tìm thấy tài khoản google"),
+                                moved: !href.includes('/signin/identifier') || href.includes('/challenge/') || href.includes('mail.google.com')
+                            };
+                        })()"""
+                    )
+                    if isinstance(chk, dict) and (chk.get("pwdVis") or not chk.get("idVis") or chk.get("moved") or chk.get("notFound")):
+                        left_email = True
+                        break
+                    if isinstance(chk, dict) and chk.get("busy"):
+                        # Đang gửi request qua proxy chậm -> chờ thêm chút, không bấm trùng
+                        time.sleep(1.5)
+                if left_email:
+                    break
 
         # Kiểm tra tài khoản không tồn tại ngay sau bước email
         body_after_email = str(sx.run_js("(document.body ? document.body.innerText : '').slice(0, 600)") or "").lower()
@@ -742,7 +843,7 @@ def stealth_login_gmail_cdp(
             sx,
             "Màn nhập Mật khẩu Gmail",
             required_selector="input[name='Passwd'], #password input[type='password'], input[type='password']",
-            timeout=35.0,
+            timeout=50.0,
             quiet=3.5,
             stop_flag=stop_flag,
         )
@@ -763,7 +864,11 @@ def stealth_login_gmail_cdp(
             cur_b = str(sx.run_js("(document.body ? document.body.innerText : '').slice(0, 500)") or "").lower()
             if "couldn't find" in cur_b or "không tìm thấy" in cur_b:
                 return "disabled", f"Tài khoản Gmail không tồn tại: {gmail_clean}"
-            return "challenge", f"Không thấy ô mật khẩu (url={cur_u[:80]})"
+            if any(k in cur_u for k in ("/signin/challenge/", "recaptcha")) or any(
+                k in cur_b for k in ("verify it's you", "verify it’s you", "xác minh danh tính", "confirm you're not a robot")
+            ):
+                return "challenge", f"Google yêu cầu xác minh trước bước mật khẩu (url={cur_u[:80]})"
+            return "unavailable", f"Không chuyển được sang ô mật khẩu (url={cur_u[:80]})"
 
         sx.idle_browse_gesture(stop_flag)
         time.sleep(random.uniform(1.3, 2.3))
@@ -774,9 +879,15 @@ def stealth_login_gmail_cdp(
             pwd_clean,
             is_password=True,
         ):
-            return "challenge", "Không điền được ô mật khẩu Google"
+            return "unavailable", "Không điền được ô mật khẩu Google"
 
-        time.sleep(random.uniform(0.8, 1.5))
+        try:
+            sx.press_key("Escape")
+            time.sleep(0.25)
+        except Exception:
+            pass
+
+        time.sleep(random.uniform(0.7, 1.3))
         pwd_next = _find_visible_box(sx, "#passwordNext button, #passwordNext", scroll_first=True)
         if pwd_next:
             sx.click_box(pwd_next)

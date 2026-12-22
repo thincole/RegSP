@@ -1217,7 +1217,16 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
                     # Giữ nguyên tab accounts.google.com đang hiện challenge để Selenium/HupSMS xử lý tiếp
                     profile_info["start_url"] = GOOGLE_LOGIN_URL
                 else:
-                    profile_info["start_url"] = _initial_profile_start_url(region, "gmail", selected_steps)
+                    # Tuyệt đối KHÔNG rơi sang Selenium chromedriver để tự gõ Email/Pass (sẽ làm Google gắn cờ Verify Phone!)
+                    logger.error(
+                        f"Dòng {row_index} ({profile_name}): ❌ Stealth Gmail chưa vào được ({st_detail}) "
+                        f"-> dừng dòng an toàn, KHÔNG dùng Selenium gõ lại để tránh làm dính Verify Phone."
+                    )
+                    try:
+                        stop_profile(profile_id)
+                    except Exception:
+                        pass
+                    return False
 
             driver = connect_selenium(profile_info)   # rect theo slot do start_profile tính
             _register_driver(driver, profile_id)
