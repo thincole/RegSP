@@ -354,7 +354,6 @@ class AutoLoginApp:
             value="admin@nguyenmaucole.io.vn",
         ).pack(side=tk.LEFT, padx=4)
         # Bỏ tick: không cài forwarding, các bước sau đọc OTP/link ngay trong Gmail của tài khoản
-        self.gmail_no_proxy_var = tk.BooleanVar(value=bool(getattr(config, 'GMAIL_STEP1_NO_PROXY', False)))
         self.gmail_manual_login_var = tk.BooleanVar(value=bool(getattr(config, 'GMAIL_MANUAL_LOGIN', False)))
         gm_step1_sub = ttk.Frame(tab_gmail)
         gm_step1_sub.pack(fill=tk.X, anchor=tk.W, pady=(0, 2))
@@ -363,12 +362,6 @@ class AutoLoginApp:
             text="FWMail (bỏ tick = đọc OTP/link trực tiếp từ Gmail)",
             variable=self.fwd_mail_var,
         ).pack(side=tk.LEFT, padx=(24, 4))
-        ttk.Checkbutton(
-            gm_step1_sub,
-            text="Không fake proxy (chỉ bước 1)",
-            variable=self.gmail_no_proxy_var,
-            command=self._on_gmail_no_proxy_change,
-        ).pack(side=tk.LEFT, padx=(12, 4))
         ttk.Checkbutton(
             gm_step1_sub,
             text="Đăng nhập thủ công (không CDP)",
@@ -708,11 +701,9 @@ class AutoLoginApp:
             if provider in ("local", "omocaptcha"):
                 self.captcha_provider_var.set(provider)
 
-            # Nút tích FWMail, Không fake proxy, Đăng nhập thủ công & Dùng HupSMS (tab Reg Gmail): nhớ lựa chọn lần trước
+            # Nút tích FWMail, Đăng nhập thủ công & Dùng HupSMS (tab Reg Gmail): nhớ lựa chọn lần trước
             if "fwd_mail" in settings:
                 self.fwd_mail_var.set(bool(settings.get("fwd_mail")))
-            if "gmail_no_proxy" in settings:
-                self.gmail_no_proxy_var.set(bool(settings.get("gmail_no_proxy")))
             if "gmail_manual_login" in settings:
                 self.gmail_manual_login_var.set(bool(settings.get("gmail_manual_login")))
             if "hupsms_enabled" in settings:
@@ -837,7 +828,6 @@ class AutoLoginApp:
             "gmail_cb_5": self.gmail_cb_vars[5].get(),
             "gmail_forwarding_domain": self.gmail_forwarding_domain_var.get(),
             "fwd_mail": bool(self.fwd_mail_var.get()),
-            "gmail_no_proxy": bool(self.gmail_no_proxy_var.get()),
             "gmail_manual_login": bool(self.gmail_manual_login_var.get()),
             "gmail_shopee_market": self.gmail_shopee_region_var.get(),
             "hupsms_enabled": bool(self.hupsms_enabled_var.get()),
@@ -919,10 +909,6 @@ class AutoLoginApp:
     def _on_fb_skip_captcha_change(self):
         if self.fb_skip_captcha_var.get() and not self.cb_vars[1].get():
             self.cb_vars[1].set(True)
-
-    def _on_gmail_no_proxy_change(self):
-        if self.gmail_no_proxy_var.get() and not self.gmail_cb_vars[1].get():
-            self.gmail_cb_vars[1].set(True)
 
     def _on_gmail_manual_login_change(self):
         if self.gmail_manual_login_var.get() and not self.gmail_cb_vars[1].get():
@@ -1467,7 +1453,6 @@ class AutoLoginApp:
                 'SHOPEE_REGION': self.gmail_shopee_region_var.get(),
                 'GMAIL_FORWARDING_DOMAIN': self.gmail_forwarding_domain_var.get(),
                 'GMAIL_FORWARDING_ENABLED': bool(self.fwd_mail_var.get()),
-                'GMAIL_STEP1_NO_PROXY': bool(self.gmail_no_proxy_var.get()),
                 'GMAIL_MANUAL_LOGIN': bool(self.gmail_manual_login_var.get()),
                 'HUPSMS_ENABLED': bool(self.hupsms_enabled_var.get()),
                 'HUPSMS_API_KEY': self.entry_hupsms_api_key.get().strip() if self.hupsms_enabled_var.get() else '',

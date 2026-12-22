@@ -27,7 +27,8 @@ from modules.gemlogin_manager import (
 )
 from modules.fast_white_captcha import check_white_captcha_headless_cdp
 from modules.facebook_login import login_facebook
-from modules.gmail_login import login_gmail, setup_gmail_forwarding, GOOGLE_LOGIN_URL
+from modules.gmail_login import login_gmail, setup_gmail_forwarding, _dismiss_gmail_popups, GOOGLE_LOGIN_URL, GMAIL_INBOX_URL
+from modules.gmail_stealth_cdp import stealth_login_gmail_cdp
 from modules.hotmail_login import (
     login_hotmail,
     setup_hotmail_forwarding,
@@ -1052,14 +1053,11 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
 
     driver = None
     profile_id = None
-    step1_no_proxy = bool(
-        gui_config.get('GMAIL_STEP1_NO_PROXY', getattr(config, 'GMAIL_STEP1_NO_PROXY', False))
-    ) and (1 in selected_steps)
     manual_gmail_login = bool(
         gui_config.get('GMAIL_MANUAL_LOGIN', getattr(config, 'GMAIL_MANUAL_LOGIN', False))
     ) and (1 in selected_steps)
     manual_login_completed = False
-    already_reopened_with_proxy = False
+    stealth_login_completed = False
 
     gmail_email = parsed.get('gmail_email', '')
     gmail_password = parsed.get('gmail_password', '')
@@ -1079,11 +1077,17 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
         with _MANUAL_GMAIL_LOCK:
             if stop_flag.is_set() or _HARD_STOP.is_set():
                 return True
+            # Nạp sẵn email/mật khẩu vào Chrome Password Manager của profile (khi profile đang đóng)
+            # -> khi mở trang login Google, Chrome tự gợi ý/điền như người dùng đã lưu mật khẩu.
+            try:
+                from utils.chrome_login_store import import_google_login
+                import_google_login(profile_id, gmail_email, gmail_password)
+            except Exception as _imp_exc:
+                logger.debug(f"Dòng {row_index} ({profile_name}): không import được credential: {_imp_exc}")
             try:
                 manual_info = start_profile_manual(
                     profile_id,
                     start_url=GOOGLE_LOGIN_URL,
-                    skip_proxy=step1_no_proxy,
                 )
             except Exception as e:
                 logger.error(f"Dòng {row_index} ({profile_name}): Lỗi mở profile chế độ thủ công - {e}")
@@ -1132,8 +1136,6 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
             return True
 
         # Còn bước Forwarding hoặc các bước Shopee (2/3/4/5) -> mở lại profile gắn Selenium
-        next_skip_proxy = bool(step1_no_proxy and need_fwd_after_manual)
-        already_reopened_with_proxy = not next_skip_proxy
         next_start_url = (
             "about:blank"
             if need_fwd_after_manual
@@ -1145,7 +1147,6 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
                 window_slot=window_slot,
                 total_windows=_WINDOW_COUNT,
                 start_url=next_start_url,
-                skip_proxy=next_skip_proxy,
             )
             profile_info["_region"] = region_code
             driver = connect_selenium(profile_info)
@@ -1158,16 +1159,66 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
                 pass
             return False
     else:
-        initial_url = _initial_profile_start_url(region, "gmail", selected_steps)
+        use_stealth_gmail_cdp = (
+            (1 in selected_steps)
+            and (get_browser_provider() == "aptmbrowser")
+            and bool(gmail_email and gmail_password)
+        )
+        initial_url = GOOGLE_LOGIN_URL if use_stealth_gmail_cdp else _initial_profile_start_url(region, "gmail", selected_steps)
         try:
             profile_info = start_profile(
                 profile_id,
                 window_slot=window_slot,
                 total_windows=_WINDOW_COUNT,
                 start_url=initial_url,
-                skip_proxy=step1_no_proxy,
             )
             profile_info["_region"] = region_code
+
+            if use_stealth_gmail_cdp:
+                st_status, st_detail = stealth_login_gmail_cdp(
+                    profile_info,
+                    gmail_email,
+                    gmail_password,
+                    recovery_email=recovery_email,
+                    twofa_secret=twofa_secret,
+                    stop_flag=stop_flag,
+                )
+                if st_status == "stopped":
+                    try:
+                        stop_profile(profile_id)
+                    except Exception:
+                        pass
+                    return True
+                if st_status in ("wrong_password", "disabled"):
+                    logger.error(f"Dòng {row_index} ({profile_name}): Login Gmail lỗi ({st_detail}). Đánh dấu 'Gmail die'.")
+                    write_status_cell(sheet_url, sheet_name, row_index, status_col, 'Gmail die', sa_file)
+                    try:
+                        stop_profile(profile_id)
+                    except Exception:
+                        pass
+                    return False
+                if st_status == "ok":
+                    stealth_login_completed = True
+                    need_fwd_after_stealth = bool(getattr(config, "GMAIL_FORWARDING_ENABLED", True))
+                    post_step1_after_stealth = [s for s in selected_steps if s in (2, 3, 4, 5)]
+                    if not need_fwd_after_stealth and not post_step1_after_stealth:
+                        logger.info(
+                            f"✅ Dòng {row_index} ({profile_name}): Đã đăng nhập Gmail (Stealth) thành công và lưu phiên vào profile!"
+                        )
+                        try:
+                            stop_profile(profile_id)
+                        except Exception:
+                            pass
+                        wait_profile_closed(profile_id, pid=profile_info.get("browser_pid"), timeout=8.0)
+                        return True
+                    # Giữ nguyên tab mail.google.com đã đăng nhập khi gắn Selenium cho Forwarding / Shopee
+                    profile_info["start_url"] = GMAIL_INBOX_URL
+                elif st_status == "challenge":
+                    # Giữ nguyên tab accounts.google.com đang hiện challenge để Selenium/HupSMS xử lý tiếp
+                    profile_info["start_url"] = GOOGLE_LOGIN_URL
+                else:
+                    profile_info["start_url"] = _initial_profile_start_url(region, "gmail", selected_steps)
+
             driver = connect_selenium(profile_info)   # rect theo slot do start_profile tính
             _register_driver(driver, profile_id)
         except Exception as e:
@@ -1252,6 +1303,13 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
                 logger.info(
                     f"Dòng {row_index} ({profile_name}): ✅ Đã đăng nhập Gmail thủ công xong -> sử dụng phiên đã lưu trong profile."
                 )
+                _dismiss_gmail_popups(driver, wait_seconds=2.5)
+                gm_ok = True
+            elif stealth_login_completed:
+                logger.info(
+                    f"Dòng {row_index} ({profile_name}): ✅ Đã đăng nhập Gmail bằng ShardX Stealth (không ChromeDriver) -> tiếp tục bước kế tiếp."
+                )
+                _dismiss_gmail_popups(driver, wait_seconds=3.0)
                 gm_ok = True
             else:
                 try:
@@ -1363,59 +1421,6 @@ def _process_single_row_gmail(row, gui_config, selected_steps, stop_flag, window
                     except Exception:
                         pass
                     fwd_email = ""
-
-            # Nếu Bước 1 chạy chế độ "Không fake proxy" và còn các bước sau (2/3/4/5):
-            # đóng phiên không-proxy để Chrome lưu cookie Gmail xuống đĩa rồi mở lại profile CÓ proxy.
-            post_step1_steps = [s for s in selected_steps if s in (2, 3, 4, 5)]
-            if step1_no_proxy and post_step1_steps and not already_reopened_with_proxy:
-                fwd_disabled_for_row = (getattr(driver, "_dsh_fwd_enabled", True) is False)
-                logger.info(
-                    f"Dòng {row_index} ({profile_name}): ✅ Xong Bước 1 (không fake proxy) -> "
-                    f"Đóng trình duyệt và mở lại CÓ PROXY cho các bước tiếp theo {post_step1_steps}..."
-                )
-                try:
-                    click_chrome_save_password(driver, timeout=0.5)
-                except Exception:
-                    pass
-                try:
-                    _unregister_driver(driver)
-                except Exception:
-                    pass
-                try:
-                    if getattr(driver, "service", None) and getattr(driver.service, "process", None):
-                        driver.service.process.kill()
-                except Exception:
-                    pass
-                driver = None
-                try:
-                    stop_profile(profile_id)
-                except Exception as stop_exc:
-                    logger.warning(f"Dòng {row_index} ({profile_name}): Lỗi đóng profile trước khi bật lại proxy - {stop_exc}")
-                time.sleep(2.0)
-
-                if stop_flag.is_set() or _HARD_STOP.is_set():
-                    return True
-
-                next_start_url = _initial_profile_start_url(region, "gmail", post_step1_steps)
-                profile_info = start_profile(
-                    profile_id,
-                    window_slot=window_slot,
-                    total_windows=_WINDOW_COUNT,
-                    start_url=next_start_url,
-                    skip_proxy=False,
-                )
-                profile_info["_region"] = region_code
-                driver = connect_selenium(profile_info)
-                _register_driver(driver, profile_id)
-                try:
-                    driver._on_white_captcha = _mark_white_captcha
-                    if fwd_disabled_for_row:
-                        driver._dsh_fwd_enabled = False
-                except Exception:
-                    pass
-                logger.info(
-                    f"Dòng {row_index} ({profile_name}): 🌐 Đã mở lại profile CÓ PROXY -> tiếp tục các bước sau."
-                )
         elif fwd_email:
             logger.info(f"Dòng {row_index} ({profile_name}): Dùng email Forwarding sẵn ở Cột H: {fwd_email}")
 
@@ -2119,15 +2124,8 @@ def process_all_rows(gui_config, selected_steps, stop_flag, progress_callback, l
             logger.info(f"📮 Cài Forwarding mail: {'BẬT' if config.GMAIL_FORWARDING_ENABLED else 'TẮT (đọc OTP/link trực tiếp từ Gmail)'}")
         except Exception:
             config.GMAIL_FORWARDING_ENABLED = True
-        config.GMAIL_STEP1_NO_PROXY = bool(
-            gui_config.get('GMAIL_STEP1_NO_PROXY', getattr(config, 'GMAIL_STEP1_NO_PROXY', False))
-        )
         config.GMAIL_MANUAL_LOGIN = bool(
             gui_config.get('GMAIL_MANUAL_LOGIN', getattr(config, 'GMAIL_MANUAL_LOGIN', False))
-        )
-        logger.info(
-            f"🌐 Bước 1 Login Gmail - Không fake proxy: "
-            f"{'BẬT (Bước 1 chạy IP trực tiếp, các bước sau tự bật lại proxy)' if config.GMAIL_STEP1_NO_PROXY else 'TẮT (dùng proxy của profile)'}"
         )
         if config.GMAIL_MANUAL_LOGIN:
             logger.info(

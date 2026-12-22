@@ -2202,6 +2202,11 @@ def _handle_google_popup(
                         tiles = all_tiles
 
                 if tiles:
+                    try:
+                        from modules.gmail_login import _wait_google_page_fully_loaded
+                        _wait_google_page_fully_loaded(driver, timeout=18.0)
+                    except Exception:
+                        pass
                     ident = (tiles[0].get_attribute("data-identifier") or gmail_clean).strip()
                     logger.info(f"Chọn tài khoản Google trong popup: {ident}")
                     if not safe_click(tiles[0], delay=2.5):
@@ -2241,7 +2246,12 @@ def _handle_google_popup(
             ]
             if email_inps and gmail_clean:
                 logger.info(f"Popup Google yêu cầu nhập email: {gmail_clean}")
-                safe_send_keys(email_inps[0], gmail_clean, delay=0.6)
+                try:
+                    from modules.gmail_login import _wait_google_signin_fully_loaded, _human_type_google_input
+                    _wait_google_signin_fully_loaded(driver, label="Popup Google Email", timeout=15.0, settle_seconds=2.0)
+                    _human_type_google_input(email_inps[0], gmail_clean, post_delay=0.8)
+                except Exception:
+                    safe_send_keys(email_inps[0], gmail_clean, delay=0.6)
                 next_btns = [
                     b for b in driver.find_elements(By.CSS_SELECTOR, "#identifierNext button, #identifierNext")
                     if b.is_displayed()
@@ -2261,7 +2271,12 @@ def _handle_google_popup(
             ]
             if pwd_inps and gmail_password:
                 logger.info("Popup Google yêu cầu nhập mật khẩu...")
-                safe_send_keys(pwd_inps[0], gmail_password, delay=0.6)
+                try:
+                    from modules.gmail_login import _wait_google_signin_fully_loaded, _human_type_google_input
+                    _wait_google_signin_fully_loaded(driver, label="Popup Google Password", timeout=15.0, settle_seconds=2.0)
+                    _human_type_google_input(pwd_inps[0], gmail_password, post_delay=0.8)
+                except Exception:
+                    safe_send_keys(pwd_inps[0], gmail_password, delay=0.6)
                 pwd_next = [
                     b for b in driver.find_elements(By.CSS_SELECTOR, "#passwordNext button, #passwordNext")
                     if b.is_displayed()

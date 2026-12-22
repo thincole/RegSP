@@ -300,11 +300,6 @@ PROFILE_BLOCK_MODE = os.getenv("PROFILE_BLOCK_MODE", "trackers").strip().lower()
 #  0 = BỎ QUA forwarding, đọc OTP/link trực tiếp trong hộp thư Gmail của tài khoản
 GMAIL_FORWARDING_ENABLED = os.getenv("GMAIL_FORWARDING_ENABLED", "1").strip().lower() in ("1", "true", "yes", "on")
 
-# Không fake proxy ở Bước 1 (Login Gmail) trong tab Reg Gmail:
-#  1 = Bước 1 mở trình duyệt chạy IP trực tiếp (không dùng proxy), xong Bước 1 tự mở lại CÓ proxy cho các bước sau
-#  0 = Dùng proxy của profile ngay từ Bước 1 (mặc định)
-GMAIL_STEP1_NO_PROXY = os.getenv("GMAIL_STEP1_NO_PROXY", "0").strip().lower() in ("1", "true", "yes", "on")
-
 # Đăng nhập Gmail thủ công ở Bước 1 (tab Reg Gmail):
 #  1 = Mở profile ở chế độ thường (KHÔNG CDP / KHÔNG Selenium) để người dùng tự đăng nhập 1 lần lưu phiên vào profile,
 #      sau đó tự chạy tiếp Forwarding / Shopee như bình thường.

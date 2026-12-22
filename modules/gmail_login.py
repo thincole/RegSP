@@ -3,6 +3,7 @@
 """
 import html
 import json
+import random
 import re
 import time
 import unicodedata
@@ -190,6 +191,48 @@ def _is_gmail_inbox_loaded(driver: WebDriver, expected_email: str = "") -> bool:
             return False
 
 
+def _wait_google_page_fully_loaded(driver: WebDriver, timeout: float = 25.0, need_input_selector: str = "") -> bool:
+    """
+    Chờ trang Google tải XONG HOÀN TOÀN rồi mới điền email/mật khẩu.
+
+    Operator phát hiện: mở trang login Google mà điền ngay khi trang chưa load hết ->
+    Google bật "Verify it's you" đòi SĐT. Chờ readyState=complete + DOM ổn định vài nhịp
+    (không còn đổi) rồi mới gõ thì không bị.
+    """
+    deadline = time.time() + max(3.0, float(timeout or 25.0))
+    last_state = None
+    stable = 0
+    while time.time() < deadline:
+        try:
+            state = driver.execute_script(
+                "return [document.readyState, document.querySelectorAll('input').length,"
+                " (document.body ? document.body.innerText.length : 0),"
+                " (document.readyState === 'complete' ? 1 : 0)];"
+            )
+        except BrowserClosedError:
+            raise
+        except Exception as exc:
+            if is_browser_closed_exception(exc):
+                raise BrowserClosedError(str(exc)) from exc
+            return False
+
+        if state == last_state:
+            stable += 1
+        else:
+            stable = 0
+            last_state = state
+
+        ready = bool(state) and str(state[0]) == "complete"
+        if ready and stable >= 3:
+            # Chờ thêm chút cho JS của Google (autofill, risk script) chạy xong
+            time.sleep(random.uniform(1.0, 2.0))
+            logger.info("⏳ Trang Google đã load xong hoàn toàn (readyState=complete, DOM ổn định) mới điền")
+            return True
+        time.sleep(0.5)
+    logger.warning("⚠️ Trang Google chưa load hết trong thời gian chờ — vẫn tiếp tục thận trọng")
+    return False
+
+
 def _dismiss_gmail_popups_in_context(driver: WebDriver) -> bool:
     """
     Quét và đóng các popup thông báo/giới thiệu trong frame hiện tại của Gmail
@@ -267,23 +310,37 @@ def _dismiss_gmail_popups_in_context(driver: WebDriver) -> bool:
                 }
             }
 
-            // 3. Các dialog giới thiệu Gmail tiêu chuẩn (role='dialog' / 'alertdialog'), bỏ qua dialog Forwarding
-            const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"]')).filter(isVisible);
+            const fireClick = (el) => {
+                try { el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window })); } catch (e) {}
+                try { el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window })); } catch (e) {}
+                try { el.click(); } catch (e) {}
+            };
+
+            // 3. Các dialog giới thiệu Gmail tiêu chuẩn (vd: 'Chào mừng bạn đến với Gmail' / 'Welcome to Gmail'), bỏ qua dialog Forwarding
+            const dialogs = Array.from(document.querySelectorAll('[role="dialog"], [role="alertdialog"], [aria-modal="true"]')).filter(isVisible);
             for (const dlg of dialogs) {
                 if (isForwardingContainer(dlg)) continue;
+                const dlgTxt = norm(dlg.innerText || '');
+                const isWelcomeDlg = dlgTxt.includes('chào mừng bạn đến với gmail') || dlgTxt.includes('welcome to gmail') || dlgTxt.includes('google workspace');
                 const dBtns = Array.from(dlg.querySelectorAll('button, [role="button"]')).filter(isVisible);
+                // Ưu tiên bấm nút đóng (×) với aria-label 'Đóng hộp thoại' / 'Close dialog' / 'Đóng' / 'Close'
                 for (const b of dBtns) {
-                    const bt = norm(b.innerText || b.textContent || '');
-                    if (DISMISS_EXACT.has(bt)) {
-                        b.click();
-                        return 'dialog_btn:' + bt;
+                    const al = norm(b.getAttribute('aria-label') || b.getAttribute('title') || b.getAttribute('data-tooltip') || '');
+                    if (
+                        al === 'close' || al === 'đóng'
+                        || al === 'close dialog' || al === 'đóng hộp thoại'
+                        || al.startsWith('close ') || al.startsWith('đóng ')
+                        || al.includes('close dialog') || al.includes('đóng hộp thoại')
+                    ) {
+                        fireClick(b);
+                        return 'dialog_close:' + al;
                     }
                 }
                 for (const b of dBtns) {
-                    const al = norm(b.getAttribute('aria-label') || '');
-                    if (al === 'close' || al === 'đóng') {
-                        b.click();
-                        return 'dialog_close:' + al;
+                    const bt = norm(b.innerText || b.textContent || '');
+                    if (DISMISS_EXACT.has(bt) || (isWelcomeDlg && (bt === 'bắt đầu' || bt === 'get started'))) {
+                        fireClick(b);
+                        return 'dialog_btn:' + bt;
                     }
                 }
             }
@@ -1111,6 +1168,7 @@ def _handle_google_post_login_prompts(
                         id_inps[0].send_keys(Keys.BACKSPACE)
                     except Exception:
                         pass
+                    _wait_google_page_fully_loaded(driver)
                     safe_send_keys(id_inps[0], gmail_email, delay=0.8)
                     id_next = [
                         b for b in driver.find_elements(By.CSS_SELECTOR, "#identifierNext button, #identifierNext")
@@ -1133,6 +1191,7 @@ def _handle_google_post_login_prompts(
                 ]
                 if pwd_inps:
                     logger.info("Điền mật khẩu Google ở bước tiếp theo...")
+                    _wait_google_page_fully_loaded(driver)
                     safe_send_keys(pwd_inps[0], gmail_password, delay=0.8)
                     pwd_next = [
                         b for b in driver.find_elements(By.CSS_SELECTOR, "#passwordNext button, #passwordNext")
@@ -1167,6 +1226,7 @@ def _handle_google_post_login_prompts(
                     time.sleep(rem + 1)
                 code = generate_2fa_code(twofa_secret)
                 logger.info("Điền mã 2FA Google...")
+                _wait_google_page_fully_loaded(driver)
                 safe_send_keys(totp_inps[0], code, delay=0.8)
                 next_btns = [
                     b for b in driver.find_elements(By.CSS_SELECTOR, "#totpNext button, #totpNext, button[type='button']")
@@ -1203,6 +1263,7 @@ def _handle_google_post_login_prompts(
                 ]
                 if rec_inps:
                     logger.info(f"Điền email khôi phục Gmail: {recovery_email}")
+                    _wait_google_page_fully_loaded(driver)
                     safe_send_keys(rec_inps[0], recovery_email, delay=0.8)
                     rec_inps[0].send_keys(Keys.RETURN)
                     time.sleep(3)
@@ -1324,6 +1385,102 @@ def _handle_google_post_login_prompts(
                 pass
 
 
+def _wait_google_signin_fully_loaded(
+    driver: WebDriver,
+    label: str = "Google Sign-In",
+    timeout: float = 20.0,
+    settle_seconds: float = 2.5,
+) -> None:
+    """
+    Chờ trang đăng nhập Google (Email / Password) tải xong HOÀN TOÀN trước khi gõ:
+      - `document.readyState === 'complete'`
+      - Không còn thanh tiến trình loading đang chạy (`[role='progressbar']` / `[aria-busy='true']`)
+      - Không phát sinh thêm tài nguyên mạng mới (`performance.getEntriesByType('resource')`)
+        liên tục trong `settle_seconds` giây.
+    """
+    check_browser_alive(driver)
+    deadline = time.time() + max(5.0, float(timeout))
+    settle = max(1.0, float(settle_seconds))
+    last_res_count = -1
+    quiet_since: Optional[float] = None
+
+    while time.time() < deadline:
+        check_browser_alive(driver)
+        try:
+            state = driver.execute_script(
+                """
+                const ready = document.readyState === 'complete';
+                let busy = false;
+                const bars = document.querySelectorAll('[role="progressbar"], [aria-busy="true"]');
+                for (const el of bars) {
+                    try {
+                        if (el.getAttribute('aria-hidden') === 'true') continue;
+                        const st = getComputedStyle(el);
+                        if (st.display === 'none' || st.visibility === 'hidden' || parseFloat(st.opacity || '1') < 0.05) continue;
+                        const r = el.getBoundingClientRect();
+                        if (r.width > 10 && r.height > 1) {
+                            busy = true;
+                            break;
+                        }
+                    } catch (e) {}
+                }
+                let resCount = 0;
+                try {
+                    resCount = performance.getEntriesByType('resource').length;
+                } catch (e) {}
+                return {ready, busy, resCount};
+                """
+            )
+        except Exception as exc:
+            if is_browser_closed_exception(exc):
+                raise BrowserClosedError(f"Trình duyệt đã bị đóng: {exc}") from exc
+            time.sleep(0.3)
+            continue
+
+        ready = bool(isinstance(state, dict) and state.get("ready"))
+        busy = bool(isinstance(state, dict) and state.get("busy"))
+        res_count = int(state.get("resCount", 0)) if isinstance(state, dict) else 0
+
+        now = time.time()
+        if ready and not busy:
+            if res_count != last_res_count:
+                last_res_count = res_count
+                quiet_since = now
+            elif quiet_since is None:
+                quiet_since = now
+            elif (now - quiet_since) >= settle:
+                logger.info(f"✅ Trang {label} đã load xong hoàn toàn (ổn định {settle:.1f}s, {res_count} resources).")
+                return
+        else:
+            last_res_count = res_count
+            quiet_since = None
+
+        time.sleep(0.3)
+
+    logger.debug(f"Hết {timeout:.0f}s chờ ổn định mạng cho {label} -> tiếp tục thao tác.")
+
+
+def _human_type_google_input(element, text: str, post_delay: float = 0.8) -> bool:
+    """Gõ từng ký tự tự nhiên vào ô nhập Google sau khi trang đã tải xong."""
+    if not element or not text:
+        return False
+    try:
+        try:
+            element.clear()
+        except Exception:
+            pass
+        if element.get_attribute("value"):
+            element.send_keys(Keys.CONTROL + "a")
+            element.send_keys(Keys.BACKSPACE)
+        for ch in text:
+            element.send_keys(ch)
+            time.sleep(random.uniform(0.035, 0.075))
+        time.sleep(max(0.2, float(post_delay)))
+        return True
+    except Exception:
+        return safe_send_keys(element, text, delay=post_delay)
+
+
 def login_gmail(
     driver: WebDriver,
     gmail_email: str,
@@ -1356,6 +1513,27 @@ def login_gmail(
         _sign_out_google_accounts(driver)
 
     try:
+        cur_start = (driver.current_url or "").lower()
+        if "accounts.google.com" in cur_start and "/challenge/" in cur_start:
+            logger.info("Trang hiện tại đã ở bước challenge Google -> xử lý trực tiếp không tải lại...")
+            _handle_google_post_login_prompts(
+                driver,
+                gmail_clean,
+                recovery_email,
+                twofa_secret,
+                gmail_password=gmail_password,
+                hupsms_api_key=hupsms_api_key,
+                hupsms_service_id=hupsms_service_id,
+                hupsms_network=hupsms_network,
+                hupsms_prefix=hupsms_prefix,
+                on_phone_verified=on_phone_verified,
+                hupsms_enabled=hupsms_enabled,
+            )
+            if _is_gmail_inbox_loaded(driver, gmail_clean):
+                _dismiss_gmail_popups(driver, wait_seconds=2.0)
+                logger.info(f"✅ Đăng nhập Gmail ({gmail_clean}) thành công sau bước xác minh!")
+                return True
+
         _safe_get(driver, GMAIL_INBOX_URL)
         wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
         time.sleep(3)
@@ -1369,7 +1547,9 @@ def login_gmail(
         if "accounts.google.com" not in cur_u:
             _safe_get(driver, GOOGLE_LOGIN_URL)
             wait_for_page_load(driver, timeout=config.PAGE_LOAD_TIMEOUT)
-            time.sleep(2.5)
+            _wait_google_signin_fully_loaded(driver, label="Google Login", timeout=20.0, settle_seconds=2.5)
+        else:
+            _wait_google_signin_fully_loaded(driver, label="Google Login", timeout=20.0, settle_seconds=2.5)
 
         if _is_gmail_inbox_loaded(driver, gmail_clean):
             _dismiss_gmail_popups(driver)
@@ -1411,6 +1591,7 @@ def login_gmail(
                         if not safe_click(use_other_btns[-1], delay=2.0):
                             driver.execute_script("arguments[0].click();", use_other_btns[-1])
                             time.sleep(2.0)
+                        _wait_google_signin_fully_loaded(driver, label="Google Email (Use another account)", timeout=15.0, settle_seconds=2.0)
         except Exception:
             pass
         finally:
@@ -1427,14 +1608,24 @@ def login_gmail(
                 driver,
                 By.CSS_SELECTOR,
                 "input#identifierId, input[type='email'], input[name='identifier']",
-                timeout=10,
+                timeout=12,
                 condition="visible",
             )
             if not email_inp:
                 raise LoginFailedError("Không tìm thấy ô nhập địa chỉ Gmail")
 
-            safe_click(email_inp, delay=0.2)
-            safe_send_keys(email_inp, gmail_clean, delay=0.8)
+            # Chờ trang nhập Email tải xong hoàn toàn (hết spinner & ổn định mạng) rồi mới điền
+            _wait_google_signin_fully_loaded(driver, label="Nhập Email Gmail", timeout=20.0, settle_seconds=2.5)
+            email_inp = wait_for_element(
+                driver,
+                By.CSS_SELECTOR,
+                "input#identifierId, input[type='email'], input[name='identifier']",
+                timeout=8,
+                condition="visible",
+            ) or email_inp
+
+            safe_click(email_inp, delay=0.4)
+            _human_type_google_input(email_inp, gmail_clean, post_delay=0.9)
             next_btn = wait_for_element(
                 driver,
                 By.CSS_SELECTOR,
@@ -1465,14 +1656,23 @@ def login_gmail(
             driver,
             By.CSS_SELECTOR,
             "input[name='Passwd'], #password input[type='password'], input[type='password']",
-            timeout=12,
+            timeout=15,
             condition="visible",
         )
         if pwd_inp:
             if not gmail_password:
                 raise LoginFailedError("Gmail yêu cầu nhập mật khẩu nhưng dữ liệu thiếu password")
-            safe_click(pwd_inp, delay=0.2)
-            safe_send_keys(pwd_inp, gmail_password, delay=0.8)
+            # Chờ trang nhập Mật khẩu tải xong hoàn toàn (hết progressbar & ổn định mạng) rồi mới điền
+            _wait_google_signin_fully_loaded(driver, label="Nhập Mật khẩu Gmail", timeout=20.0, settle_seconds=2.5)
+            pwd_inp = wait_for_element(
+                driver,
+                By.CSS_SELECTOR,
+                "input[name='Passwd'], #password input[type='password'], input[type='password']",
+                timeout=8,
+                condition="visible",
+            ) or pwd_inp
+            safe_click(pwd_inp, delay=0.4)
+            _human_type_google_input(pwd_inp, gmail_password, post_delay=0.9)
             pwd_next = wait_for_element(
                 driver,
                 By.CSS_SELECTOR,

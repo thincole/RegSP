@@ -1106,6 +1106,82 @@ def _resolve_shardbrowser_driver_path(remote_address: str) -> str:
     return _download_chromedriver_to(full_version, target_path)
 
 
+def _apply_window_rect_cdp(remote_address: str, win_rect: Dict[str, int]) -> bool:
+    """
+    Đặt ngay vị trí & kích thước cửa sổ Chrome qua CDP Browser WS (KHÔNG gắn Selenium / KHÔNG Runtime.enable / KHÔNG cướp focus).
+    Giúp các cửa sổ vào đúng ô lưới 2x2 ngay từ lúc mở, trước cả bước Stealth Gmail Login.
+    """
+    if not remote_address or not win_rect:
+        return False
+    ws = None
+    try:
+        import websocket
+
+        ver = requests.get(f"http://{remote_address}/json/version", timeout=4).json() or {}
+        browser_ws = str(ver.get("webSocketDebuggerUrl") or "").strip()
+        if not browser_ws:
+            return False
+
+        target_id = ""
+        try:
+            tabs = requests.get(f"http://{remote_address}/json/list", timeout=4).json() or []
+            page = next((t for t in tabs if isinstance(t, dict) and t.get("type") == "page" and t.get("id")), None)
+            if page:
+                target_id = str(page["id"])
+        except Exception:
+            pass
+
+        ws = websocket.create_connection(browser_ws, timeout=5)
+        cid = 0
+
+        def _send(method: str, params: dict) -> dict:
+            nonlocal cid
+            cid += 1
+            ws.send(json.dumps({"id": cid, "method": method, "params": params}))
+            while True:
+                msg = json.loads(ws.recv())
+                if msg.get("id") == cid:
+                    return msg.get("result") or {}
+
+        win_info = _send("Browser.getWindowForTarget", {"targetId": target_id} if target_id else {})
+        win_id = win_info.get("windowId")
+        if win_id is None:
+            return False
+
+        x = int(win_rect["x"])
+        y = int(win_rect["y"])
+        w = int(win_rect["width"])
+        h = int(win_rect["height"])
+        cur_state = (win_info.get("bounds") or {}).get("windowState", "normal")
+        if cur_state != "normal":
+            _send("Browser.setWindowBounds", {"windowId": win_id, "bounds": {"windowState": "normal"}})
+        _send(
+            "Browser.setWindowBounds",
+            {
+                "windowId": win_id,
+                "bounds": {
+                    "left": x,
+                    "top": y,
+                    "width": w,
+                    "height": h,
+                    "windowState": "normal",
+                },
+            },
+        )
+        slot = win_rect.get("slot", "?")
+        logger.info(f"Đã sắp xếp cửa sổ ngay khi mở (slot {slot}: x={x}, y={y}, {w}x{h})")
+        return True
+    except Exception as exc:
+        logger.debug(f"Không thể setWindowBounds qua CDP browser WS: {exc}")
+        return False
+    finally:
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+
 def _start_aptmbrowser_profile(
     profile_id: str,
     win_rect: Optional[Dict[str, int]] = None,
@@ -1122,10 +1198,22 @@ def _start_aptmbrowser_profile(
         encoded_id = urllib.parse.quote(str(profile_id), safe="")
         effective_start_url = (start_url or "").strip() or "about:blank"
         payload = {"cdp": True, "startUrl": effective_start_url}
+        if win_rect:
+            payload["windowBounds"] = {
+                "x": int(win_rect["x"]),
+                "y": int(win_rect["y"]),
+                "width": int(win_rect["width"]),
+                "height": int(win_rect["height"]),
+            }
         start_endpoint = f"/api/profiles/{encoded_id}/start?cdp=true"
         if skip_proxy:
             payload["skipProxy"] = True
             start_endpoint = f"/api/profiles/{encoded_id}/start?cdp=true&skipProxy=true"
+
+        def _prep_before_launch() -> None:
+            _prepare_clean_profile_tabs(profile_id, provider="aptmbrowser")
+            if win_rect:
+                _patch_profile_window_placement(profile_id, win_rect, provider="aptmbrowser")
 
         def _launch_with_temp_clear_proxy() -> dict:
             """
@@ -1144,7 +1232,7 @@ def _start_aptmbrowser_profile(
                 _shard_patch(f"/api/profiles/{encoded_id}", payload={"proxyId": None}, timeout=15)
             try:
                 with _start_profile_lock:
-                    _prepare_clean_profile_tabs(profile_id, provider="aptmbrowser")
+                    _prep_before_launch()
                     time.sleep(0.2)
                 return _shard_post(start_endpoint, payload=payload, timeout=60)
             finally:
@@ -1162,7 +1250,7 @@ def _start_aptmbrowser_profile(
             # Chỉ giữ lock ngắn 0.2s để giãn nhịp gửi lệnh, KHÔNG giữ lock suốt 3-7s chờ Chrome khởi động
             # (APTMBrowser quản lý trạng thái starting và --remote-debugging-port=0 độc lập theo từng profile).
             with _start_profile_lock:
-                _prepare_clean_profile_tabs(profile_id, provider="aptmbrowser")
+                _prep_before_launch()
                 time.sleep(0.2)
 
             data = _shard_post(start_endpoint, payload=payload, timeout=60)
@@ -1206,7 +1294,7 @@ def _start_aptmbrowser_profile(
             if skip_proxy and _aptm_native_skip_proxy_supported is False:
                 data = _launch_with_temp_clear_proxy()
             else:
-                _prepare_clean_profile_tabs(profile_id, provider="aptmbrowser")
+                _prep_before_launch()
                 data = _shard_post(start_endpoint, payload=payload, timeout=60)
             remote_address = _extract_cdp_address_from_shard_response(data)
 
@@ -1215,6 +1303,13 @@ def _start_aptmbrowser_profile(
 
         _active_profile_providers[str(profile_id)] = "aptmbrowser"
         driver_path = _resolve_shardbrowser_driver_path(remote_address)
+
+        # Đảm bảo cửa sổ nằm đúng ô lưới 2x2 ngay từ giây đầu (kể cả khi chạy Stealth Gmail trước Selenium)
+        if win_rect:
+            if not _apply_window_rect_cdp(remote_address, win_rect):
+                move_process_window_to_rect(
+                    data.get("pid"), win_rect, timeout=3.0, bring_to_front=False
+                )
 
         proxy_mode_tag = " [KHÔNG FAKE PROXY]" if skip_proxy else ""
         logger.info(f"APTMBrowser profile started{proxy_mode_tag}. Debug address: {remote_address}")
@@ -1529,6 +1624,7 @@ def move_process_window_to_rect(
     pid: Optional[int],
     win_rect: Dict,
     timeout: float = 5.0,
+    bring_to_front: bool = True,
 ) -> bool:
     """
     Tìm cửa sổ trình duyệt thuộc tiến trình `pid` trên Windows và đặt thẳng về tọa độ `win_rect`
@@ -1626,12 +1722,14 @@ def move_process_window_to_rect(
         def _apply(hwnd: int) -> None:
             if u32.IsZoomed(hwnd) or u32.IsIconic(hwnd):
                 u32.ShowWindow(hwnd, SW_RESTORE)
-            u32.SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_SHOWWINDOW)
-            u32.ShowWindow(hwnd, SW_SHOW)
-            try:
-                u32.SetForegroundWindow(hwnd)
-            except Exception:
-                pass
+            flags = SWP_NOZORDER | (SWP_SHOWWINDOW if bring_to_front else 0x0010)  # 0x0010 = SWP_NOACTIVATE
+            u32.SetWindowPos(hwnd, 0, x, y, w, h, flags)
+            if bring_to_front:
+                u32.ShowWindow(hwnd, SW_SHOW)
+                try:
+                    u32.SetForegroundWindow(hwnd)
+                except Exception:
+                    pass
 
         deadline = time.time() + max(0.5, float(timeout))
         found_hwnd = None
